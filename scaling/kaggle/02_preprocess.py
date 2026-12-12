@@ -20,6 +20,7 @@ ROOTS = {
 # <<nb_common>>
 
 # %%
+assert Path("scaling/splits/clips.tsv").exists(), "attach the splits dataset (local scaling/splits/)"
 from scaling.common import deadline_from_session
 DEADLINE = deadline_from_session(cap_h=12.0, safety_min=20.0)
 OUT = Path("/kaggle/working/features")

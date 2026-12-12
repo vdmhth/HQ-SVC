@@ -104,7 +104,7 @@ All Kaggle notebooks are generated from the cell scripts in `kaggle/` with
    `multisinger_en_manifest.csv`): the listing, the earlier split, the manifest and every
    generated split file. Put the inputs in `scaling/splits/` yourself, run the command above,
    and compare `splits/SHA256SUMS` with the hashes reported for the study. On Kaggle, upload
-   the whole `scaling/splits/` folder as a private dataset `hqsvc-scaling-splits` and attach
+   the whole `scaling/splits/` folder as a private dataset (any name; found by its files) and attach
    it to `02_preprocess` and `03_train`; the notebooks copy it into the working repo. Every
    feature shard records the sha256 of `clips.tsv` and every run the sha256 of `clips.tsv`,
    `singers.tsv` and of its own clip list.

@@ -10,7 +10,7 @@
 # %%
 RUN = "N010"                 # N000 N010 N025 N050 N075 N100 | N010-s2 N100-s2 | F010 F025 F050 F075
 RESUME_FROM = None           # e.g. "/kaggle/input/**/hqsvc-train-n010/runs/N010"
-FEATURES = "/kaggle/input/**/hqsvc-prep-*/features/*"   # every shard (gt, ms1..ms4, pb)
+FEATURES = "/kaggle/input/**/features/*/shard.json"     # every attached 02_preprocess output (any name)
 BENCH_STEPS = 30             # speed check before training (0 to skip)
 MAX_STEPS = None             # pilot only, e.g. 2000; None = full run
 COOLDOWN = None              # robustness branch: (from_step, n_steps), from_step in full_snapshot_steps
@@ -20,10 +20,13 @@ TRUNK_FROM = None            # cooldown: input path of the trunk run directory (
 # <<nb_common>>
 
 # %%
+assert Path("scaling/splits/clips.tsv").exists(), "attach the splits dataset (local scaling/splits/)"
 from scaling.common import deadline_from_session
 DEADLINE = deadline_from_session(cap_h=12.0, safety_min=30.0)
-feature_dirs = sorted(glob.glob(FEATURES, recursive=True))
-print("feature shards:", [Path(d).name for d in feature_dirs])
+feature_dirs = sorted(str(Path(p).parent) for p in glob.glob(FEATURES, recursive=True))
+names = [Path(d).name for d in feature_dirs]
+print("feature shards:", names)
+assert len(names) == len(set(names)), f"same shard attached twice: {feature_dirs}"
 for d in feature_dirs:
     m = json.loads((Path(d) / "shard.json").read_text())
     assert m["complete"], f"shard {m['shard']} incomplete"
