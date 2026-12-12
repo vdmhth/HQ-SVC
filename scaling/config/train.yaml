@@ -1,0 +1,35 @@
+# HQ-SVC data-scaling study: training recipe shared by every run.
+# Only the clip list (splits/runs.json) and the seed differ between runs.
+
+model:                       # = configs/hq_svc_infer.yaml (the released model)
+  mode: [film_mlp, infonce, pred_f0]
+  use_tfm: true
+  guidance_scale: null       # -> GaussianDiffusion(WaveNet)
+  drop_rate: 0.0
+  use_mi_loss: false
+  use_style_loss: false
+  hop_size: 512
+
+optim:                       # author's recipe: AdamW, constant LR, no warm-up, no clipping
+  lr: 1.5e-4
+  betas: [0.9, 0.999]
+  eps: 1.0e-8                # torch default (author code passes none)
+  weight_decay: 0.01         # torch AdamW default (author code passes none)
+
+batch:
+  P: 16                      # singer slots
+  K: 4                       # clips per slot -> batch 64
+  crop_frames: 62            # = int(wav_sec / (hop/16000)) in the author's loader (0.72 s)
+
+k_step_max: 100              # diffusion steps used for the training loss
+
+numerics:                    # PyTorch defaults of the author's setup (torch 2.0)
+  matmul_tf32: false
+  cudnn_tf32: true
+  cudnn_deterministic: true  # author sets this in train_v2.0.0_beta.py
+  cudnn_benchmark: false
+
+logging:
+  log_every: 100             # steps
+  latest_every_min: 30       # full checkpoint for resume
+  val_every: 5000            # fixed-noise loss on the PopBuTFy dev windows (monitoring only)

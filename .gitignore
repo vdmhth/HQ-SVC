@@ -45,3 +45,10 @@ Thumbs.db
 .idea/
 *.swp
 .cache/
+
+# ==========================================
+# scaling study: dataset-derived files stay out of the repo
+# (kept locally in scaling/splits/ and uploaded as a private Kaggle dataset)
+# ==========================================
+scaling/splits/
+multisinger_en_manifest.csv

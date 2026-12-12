@@ -1,0 +1,142 @@
+# HQ-SVC data-scaling study: training code
+
+Code to train the singer-count / data-hours scaling study of HQ-SVC on
+GTSinger-EN + MultiSinger-EN. Everything specific to the study lives in `scaling/`.
+The model (`utils/models/models_v2_beta.HQ_SVC`) and the feature extractors
+(`utils/data_preprocessing.get_processed_file`) are the released HQ-SVC code, used
+unchanged. `git diff main -- utils/` is empty.
+
+## Recipe
+
+| | |
+|---|---|
+| Model | released HQ-SVC (`HQ_SVC`, mode `[film_mlp, infonce, pred_f0]`, 59.98 M parameters), trained from scratch |
+| Frozen components | FACodec (content `vq_post`, timbre `spk`), RMVPE (F0), NSF-HiFiGAN mel extractor |
+| Losses | L_ddsp + L_diff + L_spk (supervised InfoNCE, tau = 0.1) + L_f0, unit weights |
+| Optimiser | AdamW (0.9, 0.999), weight decay 0.01, eps 1e-8, **constant LR 1.5e-4**, no warm-up, no clipping |
+| Batch | 64 = 16 singer slots x 4 clips (weighted P x K, below), crops of 62 frames (0.72 s) |
+| Budget | 250,000 updates for every run (author's budget) |
+| Numerics | fp32, cuDNN deterministic, TF32 off for matmul (PyTorch defaults of the author's setup) |
+
+All values are in `config/train.yaml` and identical for every run. Only the clip list
+and the seed differ between runs.
+
+**Sampler.** Each slot draws a singer with probability proportional to its number of
+clips, then 4 distinct clips of that singer, then a crop start uniformly over the whole
+clip. In expectation every clip is used 64/N times per update, the same as uniform clip
+sampling. Every anchor also has at least 3 positives for InfoNCE. Batch `t` is a pure
+function of `(seed, t)`, so a resumed run sees exactly the batches of an uninterrupted
+run.
+
+**Training-path shape fix.** In the released `HQ_SVC.forward(infer=False)` the timbre
+embedding is `[B, 1, 256]`. `infonce_loss` fails on it, and `f0_predictor` output is
+broadcast into a B x B L1 loss. `scaling/model.py` applies the fix of upstream commit
+`c6ff242` (squeeze the singleton axis) through a wrapper and a forward pre-hook.
+Parameters and the inference path are unchanged.
+
+**Same model as the author's training code.** The author's training workflow (branch
+`train`, `configs/train_v2.0.0/facodec_film_mlp.yaml`) trains `ControlSVC_v1`, which
+differs from `HQ_SVC` only in layer names and in 20 parameters that get no gradient in
+this mode. `python -m scaling.tools.check_author_equivalence --author_repo <checkout of
+train>` builds both, copies the author's initial weights into ours and compares one
+training step: losses agree to 2.2e-7 and gradients to 1.2e-7 (float32 rounding). We
+train `HQ_SVC` because the released checkpoint loads into it with strict key matching.
+
+**Same updates as the author's training loop.** `python -m scaling.tools.check_author_loop
+--author_repo <checkout of train>` runs a few updates with the author's unmodified
+`train()` (its config, model, `get_data` crops and DataLoader collate) and with our
+`make_optimizer` + `train_step` + feature bank, from the same weights on the same clips and
+crop starts. The whole weight update agrees to a relative error of 2.8e-5, against 4.0e-2
+for a negative control with the LR 1 % higher. The author's branch cannot train as
+committed (e079d90): its loop transposes the target mel and commit `c6ff242` removed the
+transpose back inside the model, so the first update fails on a shape mismatch. `HQ_SVC`
+of `main` still has that line; the tool restores it on the author's side.
+
+**Crop.** The author's loader uses `hop / 16000` as the mel frame length, so `wav_sec: 2`
+becomes 62 frames (0.72 s), and the crop start only covers about the first third of each
+clip. We keep 62 frames but draw the start uniformly over the whole clip, so that added
+hours are actually seen. With 250k updates every frame of the largest run is seen about
+48 times.
+
+**Unused imports.** `utils/ddsp/vocoder.py`, `utils/data_preprocessing.py` and
+`Amphion/.../melspec.py` import `fairseq`, `transformers` and `pyworld` at module level.
+They exist for encoders HQ-SVC does not use. If an import fails, an empty module is
+registered (`scaling/common.py: stub_unused_modules`) and the stubbed names are logged.
+
+## Runs (`splits/runs.json`)
+
+| Run | Training singers | Clips |
+|---|---|---|
+| `N000` … `N100` | GTSinger-EN (3) + nested MultiSinger-EN subsets (0/5/12/23/34/46 singers), singer order of the earlier FreeSVC study | all clips of those singers |
+| `N010-s2`, `N100-s2` | as `N010`, `N100` | same, seed 4321 |
+| `F010` … `F075` | GTSinger-EN + all 46 MultiSinger-EN singers | per singer, the first `max(4, round(f * n))` clips in a fixed hash order, `f` chosen so MultiSinger-EN hours match `N010` … `N075` |
+
+Each run saves snapshots every 25k updates and at the **epoch-matched** step
+`round(250000 * N_run / N_N100)`, plus 1/4, 1/2 and 3/4 of it. `N100` reaches E* epochs
+after 250k updates, and every run reaches the same E* epochs at its epoch-matched step.
+The snapshots at the epoch-matched step and at 250k keep the optimizer state, so they
+can start the optional LR-cooldown branch (`--cooldown_from_step`).
+
+## Reproduce
+
+All Kaggle notebooks are generated from the cell scripts in `kaggle/` with
+`python scaling/kaggle/make_notebooks.py`.
+
+1. **Assets** (`00_assets`, internet on): code at a fixed commit, the release's
+   pretrained files from `shawnpi/HQ-SVC` (pinned revision, sha256 recorded), and wheels
+   for `local-attention==1.9.3` and `einops==0.8.0`.
+2. **Listing** (`01_listing`, once): `audio_listing.tsv` → save locally as
+   `scaling/splits/listings/audio_listing.tsv`.
+3. **Splits** (local, deterministic):
+   ```bash
+   python -m scaling.build_splits     # needs splits/freesvc_scaling_split.json
+   ```
+   `freesvc_scaling_split.json` is the split of the earlier study (fingerprint
+   `e57e16b7b6402aaa`): its nested singer subsets and its GTSinger-EN base file list
+   (`base.files`, 4,827 singing files, 13.071 h) are reused unchanged.
+   MultiSinger-EN = every file of `tcsinger_work/` (20,575 files, 55.07 h, 46 singers),
+   the audio the earlier study trained on; per-singer file counts and hours are asserted
+   against that split. `multisinger_en_manifest.csv` is a different segmentation of the
+   same videos and only supplies display names. Writes
+   `splits/clips.tsv`, `singers.tsv`, `runs.json`, `runs/*.txt` and `SHA256SUMS`.
+
+   **Dataset-derived files are not in this repository** (`.gitignore`: `scaling/splits/`,
+   `multisinger_en_manifest.csv`): the listing, the earlier split, the manifest and every
+   generated split file. Put the inputs in `scaling/splits/` yourself, run the command above,
+   and compare `splits/SHA256SUMS` with the hashes reported for the study. On Kaggle, upload
+   the whole `scaling/splits/` folder as a private dataset `hqsvc-scaling-splits` and attach
+   it to `02_preprocess` and `03_train`; the notebooks copy it into the working repo. Every
+   feature shard records the sha256 of `clips.tsv` and every run the sha256 of `clips.tsv`,
+   `singers.tsv` and of its own clip list.
+4. **Features** (`02_preprocess`, one notebook per shard `gt`, `ms1`…`ms4`, `pb`):
+   ```bash
+   python -m scaling.preprocess --shard ms1 --out features --pretrain_dir PRETRAIN \
+       --root ms=... --root gt=... --root pb=...
+   ```
+   Stored as float32, exactly as `get_processed_file` returns them (about 6.5 GB per
+   shard). At training time the feature bank is copied part by part into GPU memory
+   (`--bank_device`, default `--device`; about 31 GB for `N100`).
+5. **Environment check**: `python -m scaling.check_setup --pretrain_dir PRETRAIN`
+   loads the released checkpoint with strict key matching and benchmarks the training step.
+6. **Train** (`03_train`, one notebook per run):
+   ```bash
+   python -m scaling.train --run N010 --features FEATURE_DIRS... --pretrain_dir PRETRAIN \
+       --out runs [--resume_from PREVIOUS_RUN_DIR] [--deadline_unix T]
+   ```
+   The run stops by itself before `--deadline_unix` (the notebook sets it 30 min before
+   Kaggle's 12 h cap) and writes `latest.pt` every 30 min. Resuming restores model,
+   optimizer and RNG states. On CPU, a resumed run matches an uninterrupted run exactly.
+
+## Run directory
+
+```
+runs/<RUN>/run_info.json        spec, config, clip-list hash, fingerprint
+runs/<RUN>/latest.pt            resume state
+runs/<RUN>/snapshots/step_*.pt  fixed grid (model; + optimizer at full_snapshot_steps)
+runs/<RUN>/logs/train.jsonl     mean losses every 100 updates
+runs/<RUN>/logs/val.jsonl       fixed-noise losses on PopBuTFy dev windows (monitoring only)
+runs/<RUN>/logs/sessions.jsonl  one line per session (environment, start/end step)
+runs/<RUN>/STATUS.json          running | paused | done | failed
+```
+
+No checkpoint is selected on dev or test data. Comparisons use the fixed snapshot steps.
