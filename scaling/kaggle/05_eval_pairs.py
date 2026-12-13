@@ -20,12 +20,22 @@ N_REF = 20
 # <<nb_common>>
 
 # %%
-try:
+if not glob.glob(f"{ASSETS}/wheels/pyworld-*.whl"):
+    print("no pyworld wheel in the assets: installing from PyPI (needs Internet ON)")
+    sh("pip install pyworld==0.3.5 -q")
+else:
     sh(f"pip install --no-index --no-deps --find-links {ASSETS}/wheels pyworld -q")
-except subprocess.CalledProcessError:
-    sh("pip install pyworld==0.3.5 -q")                  # needs Internet ON
+import importlib; importlib.import_module("pyworld")
+
+# files of the splits dataset may sit next to the splits folder (uploaded later): take them from anywhere
+SPLITS = Path("scaling/splits")
 for f in ("pairs_infer.txt", "listings/audio_listing.tsv", "clips.tsv"):
-    assert (Path("scaling/splits") / f).exists(), f"splits dataset without {f}: upload a new version"
+    if not (SPLITS / f).exists():
+        hits = sorted(glob.glob(f"/kaggle/input/**/{Path(f).name}", recursive=True))
+        assert len(hits) == 1, f"{f}: expected one file under /kaggle/input, got {hits}"
+        (SPLITS / f).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(hits[0], SPLITS / f)
+        print(f"{f} <- {hits[0]}")
 
 # %%
 sh(f"python -m scaling.eval_pairs --pack {find_one(PACK).parent} --pb_root {find_one(PB)} "

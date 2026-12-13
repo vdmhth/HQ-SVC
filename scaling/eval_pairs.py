@@ -8,18 +8,22 @@ and the audio listing.
 1. Every pack file (sources, ``refs/<singer>.wav``) is matched back to its PopBuTFy clip
    (duration filter, then normalized cross-correlation at 16 kHz). The match is recorded so
    that evaluation can keep these clips out of the singer centroids.
-2. ``ref20``: 20 PopBuTFy clips per target singer, chosen by a salted hash, spread over
-   the singer's songs (round robin), 2.5-15 s, voiced >= 30 %. Never a dev clip of the
-   training runs, the singer's matched source clip or its old reference clip.
-3. Eq. 6 transpose per pair and reference mode, from WORLD (DIO + StoneMask, 16 kHz)
+2. Reference banks of the FreeSVC evaluation (``eval_common.build_banks``, unchanged): the
+   clips of the target and source centroids and of the calibration, per report singer.
+3. ``ref20``: 20 PopBuTFy clips per target singer, chosen by a salted hash, spread over
+   the singer's songs (round robin; songs outside the singer's bank first), 2.5-15 s,
+   voiced >= 30 %. Never a bank clip (a reference must not be part of the centroid it is
+   scored against), a dev clip of the training runs or one of the singer's pack clips.
+4. Eq. 6 transpose per pair and reference mode, from WORLD (DIO + StoneMask, 16 kHz)
    median F0: k = clip(round(12 log2(F0_ref / F0_src)), -12, 12). ``ref1`` uses the old
    reference clip (the FreeSVC protocol), ``ref20`` the voiced frames of the 20 clips.
 
     python -m scaling.eval_pairs --pack .../inference_pack --pb_root .../popbutfy/data \
         --out /kaggle/working/eval_pairs
 
-Output: ``pairs_popbutfy.tsv``, ``refs_popbutfy.tsv``, ``clips_popbutfy.tsv`` (every pack and
-reference clip with its match and F0 statistics) and ``meta.json``.
+Output: ``pairs_popbutfy.tsv``, ``refs_popbutfy.tsv``, ``bank_popbutfy.tsv`` (+ ``reference_bank.tsv``
+as in the FreeSVC evaluation), ``clips_popbutfy.tsv`` (every pack and reference clip with its
+match and F0 statistics) and ``meta.json``.
 """
 import argparse
 import csv
@@ -30,6 +34,7 @@ from pathlib import Path
 
 import numpy as np
 
+from scaling.eval_common import BANK_MAX_CLIPS, BANK_MIN_SEC, NCC_SAME, SEED, build_banks
 from scaling.common import (SALT, SPLITS_DIR, env_info, read_tsv, sha256_bytes, sha256_file,
                             write_json_atomic, write_tsv)
 
@@ -129,22 +134,23 @@ class Corpus:
         return best
 
 
-def pick_ref20(corpus, singer, exclude, n, f0_of):
+def pick_ref20(corpus, singer, exclude, bank_songs, n, f0_of):
     clips = [c for c in corpus.by_singer[singer]
              if not c["dev"] and c["relpath"] not in exclude and REF_DUR[0] <= c["duration"] <= REF_DUR[1]]
     songs = defaultdict(list)
     for c in clips:
         songs[c["song"].lower()].append(c)
-    order = sorted(songs, key=lambda s: h("ref20-song", singer, s))
-    queues = [sorted(songs[s], key=lambda c: h("ref20-clip", c["relpath"])) for s in order]
     picked, rejected = [], []
-    while len(picked) < n and any(queues):
-        for q in queues:
-            if not q or len(picked) >= n:
-                continue
-            c = q.pop(0)
-            st = f0_of(c["relpath"])
-            (picked if st["voiced"] >= REF_MIN_VOICED else rejected).append((c, st))
+    for tier in (False, True):                  # songs outside the bank first, then the bank's songs
+        order = sorted((s for s in songs if (s in bank_songs) == tier), key=lambda s: h("ref20-song", singer, s))
+        queues = [sorted(songs[s], key=lambda c: h("ref20-clip", c["relpath"])) for s in order]
+        while len(picked) < n and any(queues):
+            for q in queues:
+                if not q or len(picked) >= n:
+                    continue
+                c = q.pop(0)
+                st = f0_of(c["relpath"])
+                (picked if st["voiced"] >= REF_MIN_VOICED else rejected).append((c, st))
     assert len(picked) == n, f"{singer}: only {len(picked)} usable reference clips"
     return picked, rejected
 
@@ -204,13 +210,27 @@ def main():
         pack_clip(pack_rel(p["source"]), p["source_singer"], p["source_song"], "source")
         pack_clip(pack_rel(p["target_ref"]), p["target_singer"], None, "ref1")
 
+    # ---- reference banks of the FreeSVC evaluation (report singers; probes = report prompts and sources)
+    report = [p for p in rows if p["split"] == "report"]
+    probes = defaultdict(list)
+    for p in report:
+        probes[p["target_singer"]].append(("prompt", str(pack / pack_rel(p["target_ref"]))))
+        probes[p["source_singer"]].append(("source", str(pack / pack_rel(p["source"]))))
+    bank_abs, bank_csv, bank_k, bank_not_found = build_banks(
+        args.pb_root, sorted({p["target_singer"] for p in report} | {p["source_singer"] for p in report}), probes)
+    pb_root = Path(args.pb_root)
+    bank = {x: [Path(f).relative_to(pb_root).as_posix() for f in fs] for x, fs in bank_abs.items()}
+    song_by_rel = {c["relpath"]: c["song"].lower() for cs in corpus.by_singer.values() for c in cs}
+
     # ---- ref20 per target singer
     targets = sorted({p["target_singer"] for p in rows}, key=lambda s: (gender_of(s), int(re.sub(r"\D", "", s))))
     ref_rows, ref20_f0 = [], {}
     for t in targets:
         T = singer_key(t)
         exclude = {r["pb_relpath"] for r in clip_rows.values() if r["singer"] == t and r["pb_relpath"]}
-        picked, rejected = pick_ref20(corpus, T, exclude, args.n_ref, f0_pb)
+        exclude |= set(bank.get(t, []))
+        bank_songs = {song_by_rel[r] for r in bank.get(t, []) if r in song_by_rel}
+        picked, rejected = pick_ref20(corpus, T, exclude, bank_songs, args.n_ref, f0_pb)
         ref20_f0[t] = np.concatenate([f0_cache[c["relpath"]] for c, _ in picked])
         old = next(r for r in clip_rows.values() if r["singer"] == t and r["kind"] == "pack_ref1")
         ref_rows.append(dict(target_singer=t, ref_mode="ref1", rank=0, path=old["path"], pb_relpath=old["pb_relpath"],
@@ -224,8 +244,9 @@ def main():
                                            pb_relpath=c["relpath"], match_score="", duration=c["duration"],
                                            sha256=sha256_file(corpus.root / c["relpath"]), **st)
         n_songs = len({c["song"].lower() for c, _ in picked})
-        print(f"[ref20] {t}: {len(picked)} clips from {n_songs} songs, {len(rejected)} rejected (voiced < "
-              f"{REF_MIN_VOICED}), {len(exclude)} excluded", flush=True)
+        shared = sum(c["song"].lower() in bank_songs for c, _ in picked)
+        print(f"[ref20] {t}: {len(picked)} clips from {n_songs} songs ({shared} from songs of its bank), "
+              f"{len(rejected)} rejected (voiced < {REF_MIN_VOICED}), {len(exclude)} excluded", flush=True)
 
     # ---- pairs with keys
     pair_rows = []
@@ -252,12 +273,16 @@ def main():
     for t in targets:
         r20 = {r["pb_relpath"] for r in ref_rows if r["target_singer"] == t and r["ref_mode"] == "ref20"}
         own = {r["pb_relpath"] for r in clip_rows.values() if r["singer"] == t and r["kind"].startswith("pack_")}
-        assert not (r20 & own) and not (r20 & dev), t
+        assert not (r20 & own) and not (r20 & dev) and not (r20 & set(bank.get(t, []))), t
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     write_tsv(out / f"pairs_{CORPUS}.tsv", pair_rows, list(pair_rows[0]))
     write_tsv(out / f"refs_{CORPUS}.tsv", ref_rows, list(ref_rows[0]))
+    write_tsv(out / f"bank_{CORPUS}.tsv", [dict(singer=x, rank=i, pb_relpath=r, song=song_by_rel.get(r, ""))
+                                           for x in sorted(bank) for i, r in enumerate(bank[x])],
+              ["singer", "rank", "pb_relpath", "song"])
+    write_tsv(out / "reference_bank.tsv", bank_csv, list(bank_csv[0]))
     crow = [{k: v for k, v in r.items() if k != "_f0"} for r in clip_rows.values()]
     cols = ["kind", "path", "singer", "song", "pb_relpath", "match_score", "duration", "sha256",
             "f0_median", "voiced", "n_voiced"]
@@ -271,6 +296,11 @@ def main():
                 n_targets=len(targets), n_ref=args.n_ref, ref_duration=REF_DUR, ref_min_voiced=REF_MIN_VOICED,
                 world=WORLD, pyworld=pyworld.__version__, match=dict(sr=MATCH_SR, min_score=MATCH_MIN_SCORE),
                 unmatched_pack_clips=unmatched, salt=SALT, env=env_info(),
+                bank=dict(k=bank_k, max_clips=BANK_MAX_CLIPS, min_sec=BANK_MIN_SEC, ncc_same=NCC_SAME, seed=SEED,
+                          sizes={x: len(v) for x, v in bank.items()}, probes_without_song=[list(map(str, t)) for t in bank_not_found]),
+                ref20_from_bank_songs={t: sum(r["ref_mode"] == "ref20" and r["target_singer"] == t
+                                              and r["song"].lower() in {song_by_rel.get(b) for b in bank.get(t, [])}
+                                              for r in ref_rows) for t in targets},
                 key_ref1_eq_key_ref20=sum(v for (a, b), v in keys.items() if a == b))
     write_json_atomic(out / "meta.json", meta)
     print(f"wrote {len(pair_rows)} pairs, {len(ref_rows)} reference rows to {out}; "
