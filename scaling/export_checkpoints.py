@@ -13,7 +13,7 @@ tensor by tensor with the snapshot.
         [--code_commit 20df7a5] [--assets_manifest .../assets/manifest.json]
 
 Steps:
-  paper          epoch-matched step + 250k of every run (default; 24 files, ~5.8 GB)
+  paper          epoch-matched step + 250k of every run (default; 22 files, ~5.3 GB: N100 and N100-s2 have one)
   final          250k
   epoch_matched  epoch-matched step (N100: 250k)
   grid           every 25k (25k ... 250k)
