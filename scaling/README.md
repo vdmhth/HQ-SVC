@@ -140,3 +140,32 @@ runs/<RUN>/STATUS.json          running | paused | done | failed
 ```
 
 No checkpoint is selected on dev or test data. Comparisons use the fixed snapshot steps.
+
+## Exported checkpoints
+
+A snapshot wraps the weights (`{"model": state_dict, "step", ...}`). The inference loader
+`load_hq_svc` expects a bare state_dict and loads it with `strict=False`, so a snapshot
+passed as `model_path` loads nothing and runs with random weights, silently. Export first
+(`04_export`, CPU):
+
+```bash
+python -m scaling.export_checkpoints --runs_root RUNS_PARENT [RUNS_PARENT ...] --out OUT \
+    [--steps paper|final|epoch_matched|grid|all|25000,50000] [--raw_steps none|...] \
+    [--only N010,N100] [--code_commit C]
+```
+
+`OUT/<RUN>/` keeps the run directory's layout: `run_info.json`, `STATUS.json` and `logs/`
+(every file but `*.pt`), raw snapshots of `--raw_steps` under `snapshots/`, and the
+inference checkpoints `<RUN>_stepXXXXXXX.pth`: a bare fp32 state_dict (289 tensors) for
+`load_hq_svc(mode='infer', model_path=...)` with `configs/hq_svc_infer.yaml`. The `.json`
+next to each records run, step, epochs, snapshot role, training data (singers, clip-list
+hash, hours), config and sha256. Each file is loaded back through `load_hq_svc` and
+compared tensor by tensor with its snapshot. `paper` (default) exports the epoch-matched
+step and 250k of every run. FACodec, RMVPE and NSF-HiFiGAN still come from the HQ-SVC
+release. `OUT/index.json` and `OUT/SHA256SUMS` list every `.pth` and raw snapshot.
+
+On Kaggle, `04_export` takes the 12 training outputs as inputs (notebook outputs or
+datasets made from them) and writes them to `/kaggle/working/<RUN>/`: its one output is
+then the only checkpoint input the inference notebooks need. Versions of one notebook
+that cannot be attached together can be listed in `SOURCES` (`owner/slug/versions/N`);
+kagglehub fetches them. `latest.pt` and unlisted snapshots are left out (20 GB cap).
