@@ -136,5 +136,7 @@ def fixed_windows(bank, crop, max_per_clip=8):
 def load_run(splits_dir, run_name):
     meta = read_json(Path(splits_dir) / "runs.json")
     run = meta["runs"][run_name]
-    ids = (Path(splits_dir) / run["clips_file"]).read_text(encoding="utf-8").split()
+    # one clip id per line; ids may contain spaces ("all is found/0000"), and the file may
+    # have CRLF line ends when the splits were built on Windows
+    ids = [l for l in (Path(splits_dir) / run["clips_file"]).read_text(encoding="utf-8").splitlines() if l]
     return meta, run, ids
