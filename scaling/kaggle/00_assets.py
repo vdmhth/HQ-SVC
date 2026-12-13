@@ -3,7 +3,7 @@
 #
 # Downloads everything the offline notebooks need into `/kaggle/working/assets`:
 # the code at a fixed commit, the pretrained files of the HQ-SVC release (FACodec,
-# RMVPE, NSF-HiFiGAN, released checkpoint) and two pure-Python wheels. Save the
+# RMVPE, NSF-HiFiGAN, released checkpoint), two pure-Python wheels and pyworld. Save the
 # version and attach its output to every other notebook as `hqsvc-scaling-assets`.
 
 # %%
@@ -11,6 +11,7 @@ REPO_URL = "https://github.com/vdmhth/HQ-SVC.git"
 REF = "main"                       # branch or tag to clone (use the release tag for paper runs)
 HF_REPO = "shawnpi/HQ-SVC"
 WHEELS = ["local-attention==1.9.3", "einops==0.8.0"]   # versions pinned in requirements.txt
+PYWORLD = "pyworld==0.3.5"
 
 # %%
 import hashlib, json, shutil, subprocess
@@ -43,6 +44,12 @@ print("code commit", commit)
 
 # wheels
 sh(f"pip download --no-deps -d {OUT}/wheels " + " ".join(WHEELS))
+# pyworld: WORLD F0 for the Eq. 6 transpose and the pitch metrics (eval only); compiled, so
+# a binary wheel for this image. Not fatal: 05_eval_pairs can also install it online.
+try:
+    sh(f"pip download --no-deps --only-binary=:all: -d {OUT}/wheels {PYWORLD}")
+except subprocess.CalledProcessError as e:
+    print("pyworld wheel not available:", e.stderr[-300:])
 
 # pretrained files of the release
 from huggingface_hub import HfApi, snapshot_download

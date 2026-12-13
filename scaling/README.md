@@ -169,3 +169,35 @@ datasets made from them) and writes them to `/kaggle/working/<RUN>/`: its one ou
 then the only checkpoint input the inference notebooks need. Versions of one notebook
 that cannot be attached together can be listed in `SOURCES` (`owner/slug/versions/N`);
 kagglehub fetches them. `latest.pt` and unlisted snapshots are left out (20 GB cap).
+
+## Evaluation set and inference
+
+The PopBuTFy test set of the FreeSVC study is reused pair for pair (`splits/pairs_infer.txt`,
+not committed: 380 `report` pairs = 20 unseen singers x 19 targets, 16 `monitor` pairs),
+so results can be compared pair by pair.
+
+1. **`05_eval_pairs`** (CPU, once; `python -m scaling.eval_pairs`). Matches every clip of
+   the old `inference_pack` back to its PopBuTFy file (duration filter + normalized
+   cross-correlation), picks 20 reference clips per target singer (salted hash, round
+   robin over the singer's songs, 2.5-15 s, voiced >= 30 %, never a training dev clip
+   nor the singer's pack clips) and computes the Eq. 6 key of every pair,
+   `clip(round(12 log2(F0_ref / F0_src)), -12, 12)`, from WORLD (DIO + StoneMask,
+   16 kHz) median F0, once per reference mode. Output: `pairs_popbutfy.tsv`,
+   `refs_popbutfy.tsv`, `clips_popbutfy.tsv`, `meta.json`.
+2. **`06_infer`** (GPU; `python -m scaling.infer`). Follows `gradio_app.predict`:
+   `get_processed_file` features, target timbre = mean FACodec timbre of the reference
+   clips, source F0 x 2^(key/12), diffusion `dpm-solver`, speed-up 10, `k_step` 100,
+   NSF-HiFiGAN. Deliberate differences: the Eq. 6 key instead of AUTO PITCH (no
+   `pred_f0`), strict weight loading, and noise seeded per pair (same seed for every
+   checkpoint), so checkpoints differ only by their weights. Reference modes: `ref20`
+   (main) and `ref1` (the FreeSVC reference clip). Resumable; a resumed session reuses
+   the saved timbre vectors and gives the same files.
+
+```
+infer/wavs/<checkpoint>/<ref_mode>/<split>/<source>__<target>.wav   16-bit, 44.1 kHz
+infer/rows/<checkpoint>.jsonl   per (ref_mode, pair): wav sha256, key, seed, peak, clipping
+infer/targets.npz               timbre vector of every (ref_mode, target singer)
+```
+
+Metrics are computed later from these files; per-pair raw values are kept so that the
+PopBuTFy and NUS-48E sets can be merged without converting again.
