@@ -14,6 +14,12 @@ k_step=100)``, NSF-HiFiGAN at 44.1 kHz. Differences, all deliberate:
 Reference modes: ``ref20`` (mean of 20 PopBuTFy clips of the target singer, main result),
 ``ref1`` (the single reference clip of the FreeSVC study).
 
+Input audio (``--input_audio native``, default): the FreeSVC pack holds its clips resampled
+for FreeSVC (24 kHz), which would feed HQ-SVC (44.1 kHz) audio without its top band. Every
+pack clip was matched back to its PopBuTFy file by ``eval_pairs``; that original 44.1 kHz
+file is used instead, after checking it is the same segment (match score >= 0.99, same
+duration within 50 ms). ``--input_audio pack`` uses the pack files as they are.
+
     python -m scaling.infer --eval_dir .../eval_pairs --pack .../inference_pack \
         --pb_root .../popbutfy/data --ckpt_dir .../export --pretrain_dir .../pretrain \
         --out /kaggle/working/infer [--ckpts all|release|N000_step0047506,...] \
@@ -100,6 +106,7 @@ def main():
     ap.add_argument("--ref_modes", default="ref20,ref1")
     ap.add_argument("--splits", default="report,monitor")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--input_audio", default="native", choices=["native", "pack"])
     ap.add_argument("--resume_from", default=None)
     ap.add_argument("--deadline_unix", type=float, default=None)
     ap.add_argument("--device", default="cuda")
@@ -129,12 +136,12 @@ def main():
     meta = dict(corpus=args.corpus, eval_meta=read_json(ev / "meta.json"),
                 pairs_sha256=sha256_file(ev / f"pairs_{args.corpus}.tsv"),
                 refs_sha256=sha256_file(ev / f"refs_{args.corpus}.tsv"),
-                infer=INFER, sr=SR, numerics=cfg["numerics"], model=cfg["model"],
+                infer=INFER, sr=SR, numerics=cfg["numerics"], model=cfg["model"], input_audio=args.input_audio,
                 seed="int(sha256(SALT|infer|pair_id)[:8], 16)", salt=SALT)
     sessions = []
     if meta_path.exists():
         old = read_json(meta_path)
-        for k in ("pairs_sha256", "refs_sha256", "infer", "model", "seed"):
+        for k in ("pairs_sha256", "refs_sha256", "infer", "model", "seed", "input_audio"):
             assert old[k] == meta[k], f"resumed output was made with another {k}"
         sessions = old.get("sessions", [])
     write_json_atomic(meta_path, dict(meta, sessions=sessions))
@@ -142,6 +149,30 @@ def main():
     def resolve(p):
         kind, rel = p.split(":", 1)
         return str({"pack": Path(args.pack), "pb": Path(args.pb_root)}[kind] / rel)
+
+    # ---- pack clips -> their original PopBuTFy files (44.1 kHz)
+    if args.input_audio == "native":
+        clips = {r["path"]: r for r in read_tsv(ev / f"clips_{args.corpus}.tsv")}
+
+        def duration(path):
+            try:
+                return sf.info(path).duration
+            except Exception:
+                import librosa
+                return librosa.get_duration(path=path)
+
+        native = {}
+        for pk in {p["src_path"] for p in pairs} | {r["path"] for r in refs if r["path"].startswith("pack:")}:
+            c = clips[pk]
+            assert c["pb_relpath"] and float(c["match_score"]) >= 0.99, f"{pk}: no PopBuTFy match ({c['match_score']})"
+            d_pack, d_pb = duration(resolve(pk)), duration(resolve("pb:" + c["pb_relpath"]))
+            assert abs(d_pack - d_pb) <= 0.05, f"{pk}: {d_pack:.3f} s but its PopBuTFy file {d_pb:.3f} s"
+            native[pk] = "pb:" + c["pb_relpath"]
+        for p in pairs:
+            p["src_pack"], p["src_path"] = p["src_path"], native[p["src_path"]]
+        for r in refs:
+            r["path"] = native.get(r["path"], r["path"])
+        print(f"input audio: {len(native)} pack clips replaced by their PopBuTFy originals", flush=True)
 
     # ---- features (checkpoint-independent): sources and every reference clip
     set_numerics(cfg["numerics"])
@@ -229,7 +260,7 @@ def main():
             sf.write(tmp, np.clip(wav, -1.0, 1.0), SR, subtype="PCM_16")
             os.replace(tmp, dst)
             row = dict(checkpoint=tag, ref_mode=mode, pair_id=p["pair_id"], split=p["split"],
-                       wav=rel.as_posix(), sha256=sha256_file(dst), samples=int(len(wav)), sr=SR,
+                       src_input=p["src_path"], wav=rel.as_posix(), sha256=sha256_file(dst), samples=int(len(wav)), sr=SR,
                        src_frames=int(len(f["f0"])), key=key, seed=seed, peak=round(peak, 4),
                        clipped=float(np.mean(np.abs(wav) > 1.0)), checkpoint_sha256=sha)
             with open(rows_path, "a", encoding="utf-8") as fh:

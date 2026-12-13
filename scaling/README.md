@@ -192,6 +192,9 @@ so results can be compared pair by pair.
    checkpoint), so checkpoints differ only by their weights. Reference modes: `ref20`
    (main) and `ref1` (the FreeSVC reference clip). Resumable; a resumed session reuses
    the saved timbre vectors and gives the same files.
+   The FreeSVC pack holds its clips at 24 kHz: every source and `ref1` clip is replaced
+   by the 44.1 kHz PopBuTFy file it was matched to (same segment: match >= 0.99, duration
+   within 50 ms), so HQ-SVC gets its native input (`--input_audio pack` keeps the pack).
 
 ```
 infer/wavs/<checkpoint>/<ref_mode>/<split>/<source>__<target>.wav   16-bit, 44.1 kHz
@@ -201,3 +204,22 @@ infer/targets.npz               timbre vector of every (ref_mode, target singer)
 
 Metrics are computed later from these files; per-pair raw values are kept so that the
 PopBuTFy and NUS-48E sets can be merged without converting again.
+
+## Metrics (`07_eval`)
+
+Scored with the protocol of the FreeSVC scaling evaluation, ported unchanged into
+`eval_common.py`: reference banks (other PopBuTFy recordings of every report singer,
+songs containing its prompt or source excluded), calibration on the banks (12-clip
+centroids, 20 splits: ceiling, floor, gender-matched floors), ReDimNet-b6 (vox2, `ft_lm`) and
+ReDimNet2-b6 (`lm`) via torch.hub, WORLD F0 (16 kHz, 10 ms, 65-1100 Hz) against the source
+transposed by the applied key.
+
+- `eval_metrics` (GPU, Internet for torch.hub) writes raw values per file and per pair:
+  embeddings of every real clip and output, F0 contours, `calibration.json`,
+  `centroids.npz` and `per_pair.tsv` (raw cosines, SECS, leakage pooled and gender-matched,
+  same-gender ID, F0 metrics, output checks). Caches are keyed by wav sha256 and reused.
+- `eval_stats` (CPU) reads one or more `per_pair.tsv` (e.g. PopBuTFy + NUS-48E) and writes
+  `points.csv`, `slopes.csv`, `paired.csv`: 95 % cluster-bootstrap CIs over target singers,
+  sign-flip tests with Holm per metric, slopes per doubling of training singers (nested
+  runs) and of hours (F runs + N100), F vs N at matched hours, seed pairs, final vs
+  epoch-matched; every comparison at both reading points.

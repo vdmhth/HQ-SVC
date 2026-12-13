@@ -165,7 +165,16 @@ def build_banks(popbutfy_root, singers, probes, log=print):
 
 # ----------------------------------------------------------------------------- speaker encoders
 def make_encoder(name, dev):
+    import os
     import torch
+    if os.environ.get("HQSVC_EVAL_FAKE_ENCODER"):      # local smoke test only: deterministic stand-in
+        W = np.random.default_rng({"redimnet": 1, "redimnet2": 2, "wavlm": 3}[name]).standard_normal((48, 257))
+
+        def fake(x):
+            x = np.pad(x, (0, max(0, 512 * 8 - len(x))))
+            fr = x[: len(x) // 512 * 512].reshape(-1, 512)
+            return unit(W @ np.log1p(np.abs(np.fft.rfft(fr, axis=1))).mean(0))
+        return fake
     h = ENC_HUB[name]
     m = torch.hub.load(h["repo"], h["entry"], trust_repo=True, **h["kwargs"])
     m = m.eval().to(dev)
