@@ -17,8 +17,13 @@ Reference modes: ``ref20`` (mean of 20 PopBuTFy clips of the target singer, main
 Input audio (``--input_audio native``, default): the FreeSVC pack holds its clips resampled
 for FreeSVC (24 kHz), which would feed HQ-SVC (44.1 kHz) audio without its top band. Every
 pack clip was matched back to its PopBuTFy file by ``eval_pairs``; that original 44.1 kHz
-file is used instead, after checking it is the same segment (match score >= 0.99, same
-duration within 50 ms). ``--input_audio pack`` uses the pack files as they are.
+file is used instead (match score >= 0.99). When the pack clip is the whole file (same
+duration within 50 ms) the file is read as it is; when it was cut from a longer file (the
+10 s reference clips), the same segment is cut from the original at its own rate (offset from
+the cross-correlation peak, checked >= 0.99 at 16 kHz) and written to ``<out>/inputs/``.
+The rows' ``src_input`` (what eval_metrics compares the output with) is the PopBuTFy file
+for whole files and the pack clip for cut ones; ``src_audio`` is what was converted.
+``--input_audio pack`` uses the pack files as they are.
 
     python -m scaling.infer --eval_dir .../eval_pairs --pack .../inference_pack \
         --pb_root .../popbutfy/data --ckpt_dir .../export --pretrain_dir .../pretrain \
@@ -29,6 +34,7 @@ Output ``<out>/``:
   wavs/<checkpoint>/<ref_mode>/<split>/<source>__<target>.wav   16-bit, 44.1 kHz
   rows/<checkpoint>.jsonl     one line per (ref_mode, pair): wav, sha256, key, seed, peak, ...
   targets.npz                 the timbre vector used for every (ref_mode, target singer)
+  inputs/, inputs.json        segments cut from the originals (native input) and the mapping
   infer_meta.json, STATUS.json
 """
 import argparse
@@ -84,6 +90,38 @@ def load_model(model_cfg, path, is_release, device):
     assert len(sd) == RELEASE_N_KEYS, f"{path}: {len(sd)} tensors"
     model.load_state_dict(sd, strict=True)
     return model.to(device).eval()
+
+
+def cut_original(pack_path, pb_path, out, rel):
+    """Write the segment of the original file that the (resampled, cut) pack clip holds.
+
+    The offset comes from the cross-correlation peak at the original's rate; the segment is
+    checked against the pack clip at 16 kHz (normalized correlation >= 0.99)."""
+    import librosa
+    import soundfile as sf
+    from scaling.eval_pairs import MATCH_SR, xcorr_score
+    y, sr0 = librosa.load(pb_path, sr=None, mono=True)
+    xp, srp = librosa.load(pack_path, sr=None, mono=True)
+    x = librosa.resample(xp, orig_sr=srp, target_sr=sr0).astype(np.float64)
+    y64 = y.astype(np.float64)
+    n = len(x)
+    assert n < len(y64), (pack_path, n, len(y64))
+    size = 1 << int(np.ceil(np.log2(n + len(y64))))
+    c = np.fft.irfft(np.fft.rfft(y64, size) * np.conj(np.fft.rfft(x, size)), size)[: len(y64) - n + 1]
+    e = np.concatenate([[0.0], np.cumsum(y64 * y64)])
+    c = c / np.sqrt(np.maximum(e[n:] - e[:-n], 1e-12))
+    start = int(np.argmax(c))
+    seg = y[start:start + n]
+    score = xcorr_score(librosa.resample(seg, orig_sr=sr0, target_sr=MATCH_SR).astype(np.float64),
+                        librosa.resample(xp, orig_sr=srp, target_sr=MATCH_SR).astype(np.float64))
+    assert score >= 0.99, f"{pack_path}: the cut at {start / sr0:.3f} s of {pb_path} scores {score:.4f}"
+    dst = Path(out) / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.stem + ".tmp.wav")
+    sf.write(tmp, seg, sr0, subtype="FLOAT")
+    os.replace(tmp, dst)
+    return f"out:{rel}", dict(start=start, samples=n, sr=int(sr0), start_s=round(start / sr0, 4),
+                              score_16k=round(score, 5), sha256=sha256_file(dst))
 
 
 def set_numerics(cfg):
@@ -148,11 +186,14 @@ def main():
 
     def resolve(p):
         kind, rel = p.split(":", 1)
-        return str({"pack": Path(args.pack), "pb": Path(args.pb_root)}[kind] / rel)
+        return str({"pack": Path(args.pack), "pb": Path(args.pb_root), "out": out}[kind] / rel)
 
-    # ---- pack clips -> their original PopBuTFy files (44.1 kHz)
+    # ---- pack clips -> their original PopBuTFy audio (44.1 kHz)
+    for p in pairs:
+        p["src_eval"] = p["src_path"]            # the clip the evaluation compares the output with
     if args.input_audio == "native":
         clips = {r["path"]: r for r in read_tsv(ev / f"clips_{args.corpus}.tsv")}
+        cuts = []
 
         def duration(path):
             try:
@@ -162,17 +203,28 @@ def main():
                 return librosa.get_duration(path=path)
 
         native = {}
-        for pk in {p["src_path"] for p in pairs} | {r["path"] for r in refs if r["path"].startswith("pack:")}:
+        for pk in sorted({p["src_path"] for p in pairs} | {r["path"] for r in refs if r["path"].startswith("pack:")}):
             c = clips[pk]
             assert c["pb_relpath"] and float(c["match_score"]) >= 0.99, f"{pk}: no PopBuTFy match ({c['match_score']})"
             d_pack, d_pb = duration(resolve(pk)), duration(resolve("pb:" + c["pb_relpath"]))
-            assert abs(d_pack - d_pb) <= 0.05, f"{pk}: {d_pack:.3f} s but its PopBuTFy file {d_pb:.3f} s"
-            native[pk] = "pb:" + c["pb_relpath"]
+            if abs(d_pack - d_pb) <= 0.05:       # the whole file
+                native[pk] = "pb:" + c["pb_relpath"]
+                continue
+            assert d_pack < d_pb, f"{pk}: {d_pack:.3f} s but its PopBuTFy file {d_pb:.3f} s"
+            native[pk], info = cut_original(resolve(pk), resolve("pb:" + c["pb_relpath"]),
+                                            out, "inputs/" + pk.split(":", 1)[1])
+            cuts.append(dict(pack=pk, pb_relpath=c["pb_relpath"], **info))
+            print(f"[cut] {pk}: {d_pack:.3f} s at {info['start_s']:.3f} s of {c['pb_relpath']} "
+                  f"({d_pb:.3f} s, score {info['score_16k']:.4f})", flush=True)
         for p in pairs:
             p["src_pack"], p["src_path"] = p["src_path"], native[p["src_path"]]
+            if p["src_path"].startswith("pb:"):
+                p["src_eval"] = p["src_path"]
         for r in refs:
             r["path"] = native.get(r["path"], r["path"])
-        print(f"input audio: {len(native)} pack clips replaced by their PopBuTFy originals", flush=True)
+        write_json_atomic(out / "inputs.json", dict(native=native, cuts=cuts))
+        print(f"input audio: {len(native)} pack clips replaced by their PopBuTFy originals "
+              f"({len(cuts)} of them cut from a longer file, written to {out / 'inputs'})", flush=True)
 
     # ---- features (checkpoint-independent): sources and every reference clip
     set_numerics(cfg["numerics"])
@@ -260,7 +312,7 @@ def main():
             sf.write(tmp, np.clip(wav, -1.0, 1.0), SR, subtype="PCM_16")
             os.replace(tmp, dst)
             row = dict(checkpoint=tag, ref_mode=mode, pair_id=p["pair_id"], split=p["split"],
-                       src_input=p["src_path"], wav=rel.as_posix(), sha256=sha256_file(dst), samples=int(len(wav)), sr=SR,
+                       src_input=p["src_eval"], src_audio=p["src_path"], wav=rel.as_posix(), sha256=sha256_file(dst), samples=int(len(wav)), sr=SR,
                        src_frames=int(len(f["f0"])), key=key, seed=seed, peak=round(peak, 4),
                        clipped=float(np.mean(np.abs(wav) > 1.0)), checkpoint_sha256=sha)
             with open(rows_path, "a", encoding="utf-8") as fh:

@@ -193,13 +193,17 @@ so results can be compared pair by pair.
    (main) and `ref1` (the FreeSVC reference clip). Resumable; a resumed session reuses
    the saved timbre vectors and gives the same files.
    The FreeSVC pack holds its clips at 24 kHz: every source and `ref1` clip is replaced
-   by the 44.1 kHz PopBuTFy file it was matched to (same segment: match >= 0.99, duration
-   within 50 ms), so HQ-SVC gets its native input (`--input_audio pack` keeps the pack).
+   by the 44.1 kHz PopBuTFy audio it was matched to (match >= 0.99), so HQ-SVC gets its
+   native input (`--input_audio pack` keeps the pack). A clip that is the whole file
+   (duration within 50 ms) is read as it is; a clip cut from a longer file (the 10 s
+   `ref1` clips) is cut again from the original at the cross-correlation peak (checked
+   >= 0.99 at 16 kHz) into `infer/inputs/`.
 
 ```
 infer/wavs/<checkpoint>/<ref_mode>/<split>/<source>__<target>.wav   16-bit, 44.1 kHz
 infer/rows/<checkpoint>.jsonl   per (ref_mode, pair): wav sha256, key, seed, peak, clipping
 infer/targets.npz               timbre vector of every (ref_mode, target singer)
+infer/inputs/, inputs.json      segments cut from the originals, pack clip -> input mapping
 ```
 
 Metrics are computed later from these files; per-pair raw values are kept so that the
