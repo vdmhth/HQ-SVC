@@ -246,7 +246,17 @@ transposed by the applied key.
   epoch-matched, each run vs the release; every comparison at both reading points. Column
   `stratum`: `all`, target gender (`tgt_F`, `tgt_M`) and, when several corpora are read,
   each corpus and corpus x target gender (step readings and trajectory within one corpus).
-  `07_eval` `OTHER_PER_PAIR` adds the other set's `per_pair.tsv`.
+  Rows found in several `per_pair.tsv` are kept once (the first file wins).
+- `07_eval` scores every attached set in one run (PopBuTFy and NUS-48E, each with its own
+  banks and calibration; `RESUME="auto"` reuses the caches of an earlier 07 output of the same
+  set, whose `per_pair.tsv` also fills in checkpoints whose 06 output is not attached), then
+  writes the joint statistics and figures to `/kaggle/working/stats/`. The inputs are listed
+  in the notebook.
+- `plot_stats` (CPU) draws `stats/figures/`: `scaling` (metric vs training singers and hours,
+  epoch-matched and final, 95 % CI, release as a line), `trajectory` (metric vs training step
+  of every run, epoch-matched snapshot ringed; needs the extra snapshots), `gender` (per run,
+  female vs male targets, per corpus when two are read). Locally on a downloaded result:
+  `python -m scaling.plot_stats --stats eval/stats`.
 - Every snapshot (trajectory over training steps): export the other 142 snapshots with
   `04_export` `STEPS="rest"` (all but the paper ones; about 34 GB, so two exports under the
   20 GB output limit, e.g. `ONLY="N000,N010,N010-s2,N025,N050,N075"` and

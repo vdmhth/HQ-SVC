@@ -2,39 +2,57 @@
 # # HQ-SVC scaling · 07 eval (GPU, offline)
 #
 # Scores every conversion of 06_infer with the protocol of the FreeSVC evaluation
-# (`scaling/eval_common.py`): ReDimNet-b6 and ReDimNet2-b6 (code and weights from the
-# torch.hub cache of the assets, `assets/torch_hub/`: no Internet), calibration on the reference banks of 05_eval_pairs, WORLD F0 against the source
-# transposed by the pair's key. `scaling/eval_metrics.py` writes raw per-pair values and
-# caches; `scaling/eval_stats.py` then computes the curves, slopes and paired tests.
+# (`scaling/eval_common.py`): ReDimNet-b6 and ReDimNet2-b6 (code and weights from the torch.hub
+# cache of the assets: no Internet), calibration on the reference banks of 05, WORLD F0 against
+# the source transposed by the pair's key. One run scores **every attached set** (PopBuTFy and
+# NUS-48E, each with its own banks and calibration: `scaling/eval_metrics.py`), then reads them
+# together (`scaling/eval_stats.py`) and draws the figures (`scaling/plot_stats.py`).
 #
-# **Inputs:** assets, the splits dataset (`runs.json`), the 05_eval_pairs output, every
-# 06_infer output (several accounts: attach them all; a conversion found twice with
-# different audio stops the run), the FreeSVC output holding `inference_pack/`, PopBuTFy.
-# Optional: an earlier output of this notebook (`RESUME_FROM`: embeddings and F0 are
-# reused), the FreeSVC `calibration.json` (`EXPECT_CALIBRATION`: printed next to ours).
-# **Output:** `/kaggle/working/eval/` (`per_pair.tsv`, `calibration.json`, caches) and
-# `/kaggle/working/eval/stats/` (`points.csv`, `slopes.csv`, `paired.csv`, `trajectory.csv`;
-# column `stratum`: all, target gender, and per corpus when `OTHER_PER_PAIR` adds one).
+# ## Inputs
 #
-# NUS-48E: `CORPUS = "nus48e"`, `REF_MODES = "ref20"`, the 05_eval_pairs_nus output and the
-# NUS 06_infer output(s) attached (PopBuTFy infer outputs may stay attached: their rows are
-# skipped). Output in `/kaggle/working/eval_nus48e/`. To read both sets together, attach the
-# other set's 07 output and point `OTHER_PER_PAIR` at its `per_pair.tsv`.
+# | input | what for | needed |
+# |---|---|---|
+# | `hqsvc-scaling-assets` (00_assets, commit with `plot_stats.py`) | code, pyworld wheel, encoders (`torch_hub/`) | yes |
+# | splits dataset (private; `runs.json`) | runs, epoch-matched steps, snapshots | yes |
+# | 05_eval_pairs output (`eval_pairs/`) | PopBuTFy pairs, references, banks | for PopBuTFy |
+# | `infer_pair_scale` (FreeSVC `inference_pack/`) | PopBuTFy `ref1` clips and cut sources | for PopBuTFy |
+# | `popbutfy` | PopBuTFy banks and source originals | for PopBuTFy |
+# | 05_eval_pairs_nus output (`eval_pairs_nus48e/`) | NUS-48E pairs, references, banks, segments | for NUS-48E |
+# | **every 06_infer output** (`infer/`): first export (22 checkpoints + release), rest A (72), rest B (70), NUS-48E (23) | the conversions | yes |
+# | earlier output(s) of this notebook (`eval/`, `eval_nus48e/`) | cached embeddings and F0 (`RESUME`); their `per_pair.tsv` fills in checkpoints whose 06 output is not attached | optional (faster) |
+# | FreeSVC `calibration.json` | printed next to ours (`EXPECT_CALIBRATION`) | optional |
+#
+# Not needed: the checkpoint datasets (04_export), NUS-48E audio (its segments are in
+# `eval_pairs_nus48e/`). A conversion found twice with different audio stops the run; the same
+# 06 output attached twice (original and copy) is harmless.
+#
+# ## Output
+#
+# `/kaggle/working/eval/` (PopBuTFy) and `/kaggle/working/eval_nus48e/`: `per_pair.tsv`,
+# `calibration.json`, `meta.json`, caches. `/kaggle/working/stats/`: `points.csv`, `slopes.csv`,
+# `paired.csv`, `trajectory.csv` (column `stratum`: all, target gender, each set, set x gender)
+# and `figures/` (`scaling*`, `trajectory*`, `gender`; PNG + PDF). `eval_results.zip`: all of it
+# without the caches.
+#
+# ## Expected log
+#
+# PopBuTFy: `380 pairs, 20 targets, 165 checkpoints, modes ['ref20', 'ref1']: 71440 outputs,
+# 0 missing; 142 (checkpoint, mode) not converted` (the extra snapshots have `ref20` only).
+# NUS-48E: `396 pairs, 12 targets, 23 checkpoints, modes ['ref20']: 9108 outputs, 0 missing`.
 
 # %%
-CORPUS = "popbutfy"           # popbutfy | nus48e
-REF_MODES = "ref20,ref1"
+CORPORA = "auto"             # auto: every set whose 05 output is attached | "popbutfy" | "nus48e" | "popbutfy,nus48e"
+REF_MODES = {"popbutfy": "ref20,ref1", "nus48e": "ref20"}
 SPLITS = "report"
 CKPTS = "all"
-RESUME_FROM = None           # e.g. "/kaggle/input/**/hqsvc-eval/eval"
-EXPECT_CALIBRATION = None    # e.g. "/kaggle/input/**/en_scaling_metrics/calibration.json"
+RESUME = "auto"              # auto: an earlier output of this notebook for the same set, if attached | None
+EXPECT_CALIBRATION = None    # e.g. "/kaggle/input/**/en_scaling_metrics/calibration.json" (PopBuTFy)
 INFER = "/kaggle/input/**/infer/infer_meta.json"         # every 06_infer output
-OTHER_PER_PAIR = None        # e.g. "/kaggle/input/**/eval_nus48e/per_pair.tsv": the other set, for merged stats
-EVAL = {"popbutfy": "/kaggle/input/**/eval_pairs/meta.json",           # 05_eval_pairs output
-        "nus48e": "/kaggle/input/**/eval_pairs_nus48e/meta.json"}[CORPUS]  # 05_eval_pairs_nus output
-OUT = "/kaggle/working/eval" if CORPUS == "popbutfy" else f"/kaggle/working/eval_{CORPUS}"
+EVALS = {"popbutfy": "/kaggle/input/**/eval_pairs/meta.json",          # 05_eval_pairs output
+         "nus48e": "/kaggle/input/**/eval_pairs_nus48e/meta.json"}        # 05_eval_pairs_nus output
 PACK = "/kaggle/input/**/inference_pack/pairs.csv"
 PB = "/kaggle/input/**/popbutfy/data"
+STATS = "/kaggle/working/stats"
 
 # %%
 # <<nb_common>>
@@ -51,37 +69,71 @@ if HUB.exists():
 else:
     print("no torch_hub in the assets: encoders downloaded by torch.hub (needs Internet ON; rerun 00_assets)")
 import importlib; importlib.import_module("pyworld")
+assert Path("scaling/plot_stats.py").exists(), "assets made before plot_stats.py: rerun 00_assets"
 assert Path("scaling/splits/runs.json").exists(), "attach the splits dataset (runs.json)"
-infer_dirs = sorted(str(Path(p).parent) for p in glob.glob(INFER, recursive=True))
-print("infer outputs:", *infer_dirs, sep="\n  ")
+
+infer_dirs = sorted({str(Path(p).parent) for p in glob.glob(INFER, recursive=True)})
 assert infer_dirs, "attach the 06_infer output(s)"
+print("infer outputs:")
+for d in infer_dirs:
+    st = json.loads((Path(d) / "STATUS.json").read_text()) if (Path(d) / "STATUS.json").exists() else {}
+    corpus = json.loads((Path(d) / "infer_meta.json").read_text()).get("corpus")
+    print(f"  {d}: {corpus}, {len(list((Path(d) / 'rows').glob('*.jsonl')))} checkpoints, state {st.get('state')}")
+
+found = {c: sorted(glob.glob(g, recursive=True)) for c, g in EVALS.items()}
+corpora = [c for c in EVALS if found[c]] if CORPORA == "auto" else CORPORA.split(",")
+assert corpora, f"attach a 05 output (05_eval_pairs and/or 05_eval_pairs_nus): {found}"
+for c in corpora:
+    assert len(found[c]) == 1, f"{c}: expected one 05 output, found {found[c]}"
+
+# earlier outputs of this notebook (calibration.json written by eval_metrics names its set)
+earlier = {}
+for p in glob.glob("/kaggle/input/**/calibration.json", recursive=True):
+    try:
+        cal = json.loads(Path(p).read_text())
+    except Exception:
+        continue
+    d = Path(p).parent
+    if cal.get("corpus") in EVALS and (d / "emb").is_dir():
+        earlier.setdefault(cal["corpus"], []).append(d)
+for c, ds in earlier.items():                    # several: the one with the most cached checkpoints
+    earlier[c] = sorted(ds, key=lambda d: -len(list((d / "emb").rglob("*.npz"))))
+print("sets:", corpora, "| earlier outputs:", {c: [str(d) for d in v] for c, v in earlier.items()})
 
 # %%
-assert CORPUS == "popbutfy" or REF_MODES == "ref20", "NUS-48E has only ref20"
-cmd = (f"python -m scaling.eval_metrics --eval_dir {find_one(EVAL).parent} --corpus {CORPUS} "
-       f"--infer_dir {' '.join(infer_dirs)} "
-       + (f"--pack {find_one(PACK).parent} --pb_root {find_one(PB)} " if CORPUS == "popbutfy" else "") +
-       f"--ref_modes {REF_MODES} --splits {SPLITS} --ckpts {CKPTS} --out {OUT}")
-if HUB.exists():
-    cmd += f" --torch_hub {HUB}"
-if RESUME_FROM:
-    cmd += f" --resume_from {find_one(RESUME_FROM)}"
-if EXPECT_CALIBRATION:
-    cmd += f" --expect_calibration {find_one(EXPECT_CALIBRATION)}"
-sh(cmd)
+OUTS = {}
+for c in corpora:
+    out = "/kaggle/working/eval" if c == "popbutfy" else f"/kaggle/working/eval_{c}"
+    cmd = (f"python -m scaling.eval_metrics --eval_dir {Path(found[c][0]).parent} --corpus {c} "
+           f"--infer_dir {' '.join(infer_dirs)} "
+           + (f"--pack {find_one(PACK).parent} --pb_root {find_one(PB)} " if c == "popbutfy" else "") +
+           f"--ref_modes {REF_MODES[c]} --splits {SPLITS} --ckpts {CKPTS} --out {out}")
+    if HUB.exists():
+        cmd += f" --torch_hub {HUB}"
+    if RESUME == "auto" and earlier.get(c):
+        cmd += f" --resume_from {earlier[c][0]}"
+    if EXPECT_CALIBRATION and c == "popbutfy":
+        cmd += f" --expect_calibration {find_one(EXPECT_CALIBRATION)}"
+    print(f"\n===== {c} =====")
+    sh(cmd)
+    OUTS[c] = out
 
 # %%
-per_pair = [f"{OUT}/per_pair.tsv"] + ([str(find_one(OTHER_PER_PAIR))] if OTHER_PER_PAIR else [])
-sh(f"python -m scaling.eval_stats --per_pair {' '.join(per_pair)} --ref_modes {REF_MODES} --out {OUT}/stats")
+# statistics of all sets together: this run's per_pair first; per_pair.tsv of earlier outputs
+# after it, so that they only fill in checkpoints not scored here (eval_stats keeps the first row)
+per_pair = [f"{o}/per_pair.tsv" for o in OUTS.values()]
+per_pair += [str(d / "per_pair.tsv") for c in corpora for d in earlier.get(c, []) if (d / "per_pair.tsv").exists()]
+modes = ",".join(dict.fromkeys(m for c in corpora for m in REF_MODES[c].split(",")))
+sh(f"python -m scaling.eval_stats --per_pair {' '.join(per_pair)} --ref_modes {modes} --out {STATS}")
+sh(f"python -m scaling.plot_stats --stats {STATS}")           # figures: {STATS}/figures/*.png|pdf
+sh(f"ls -la {STATS} {STATS}/figures && du -sh {' '.join(OUTS.values())} {STATS}")
 
 # %%
-sh(f"ls -la {OUT} {OUT}/stats && du -sh {OUT}")
-
-# %%
-# download links (interactive session): results only (small), and everything incl. the caches
+# download links (interactive session): results without the caches, and everything
 from IPython.display import FileLink, display
 os.chdir("/kaggle/working")
-name = Path(OUT).name
+names = [Path(o).name for o in OUTS.values()] + [Path(STATS).name]
+excl = " ".join(f"'{n}/emb/*' '{n}/f0/*'" for n in names)
 sh("rm -f eval_results.zip eval_full.zip")
-sh(f"zip -qr eval_results.zip {name} -x '{name}/emb/*' '{name}/f0/*' && zip -qr eval_full.zip {name} && ls -la *.zip")
+sh(f"zip -qr eval_results.zip {' '.join(names)} -x {excl} && zip -qr eval_full.zip {' '.join(names)} && ls -la *.zip")
 display(FileLink("eval_results.zip"), FileLink("eval_full.zip"))
