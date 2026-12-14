@@ -145,8 +145,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--eval_dir", required=True, help="output of scaling.eval_pairs")
     ap.add_argument("--corpus", default="popbutfy")
-    ap.add_argument("--pack", required=True)
-    ap.add_argument("--pb_root", required=True)
+    ap.add_argument("--pack", default=None, help="FreeSVC inference_pack (PopBuTFy set)")
+    ap.add_argument("--pb_root", default=None, help="PopBuTFy audio (PopBuTFy set)")
     ap.add_argument("--ckpt_dir", default=None, help="output of 04_export (index.json)")
     ap.add_argument("--pretrain_dir", required=True)
     ap.add_argument("--ckpts", default="all",
@@ -203,9 +203,12 @@ def main():
         for k in ("pairs_sha256", "refs_sha256", "infer", "model", "seed", "input_audio"):
             assert old[k] == meta[k], f"--skip_from {d} was made with another {k}"
 
+    roots = {"pack": args.pack, "pb": args.pb_root, "out": out, "ev": ev}   # ev: clips written by eval_pairs_nus
+
     def resolve(p):
         kind, rel = p.split(":", 1)
-        return str({"pack": Path(args.pack), "pb": Path(args.pb_root), "out": out}[kind] / rel)
+        assert roots[kind] is not None, f"{p}: pass --{kind if kind == 'pack' else 'pb_root'}"
+        return str(Path(roots[kind]) / rel)
 
     # ---- pack clips -> their original PopBuTFy audio (44.1 kHz)
     for p in pairs:
@@ -222,7 +225,8 @@ def main():
                 return librosa.get_duration(path=path)
 
         native = {}
-        for pk in sorted({p["src_path"] for p in pairs} | {r["path"] for r in refs if r["path"].startswith("pack:")}):
+        for pk in sorted({p["src_path"] for p in pairs if p["src_path"].startswith("pack:")}
+                         | {r["path"] for r in refs if r["path"].startswith("pack:")}):
             c = clips[pk]
             assert c["pb_relpath"] and float(c["match_score"]) >= 0.99, f"{pk}: no PopBuTFy match ({c['match_score']})"
             d_pack, d_pb = duration(resolve(pk)), duration(resolve("pb:" + c["pb_relpath"]))
@@ -236,6 +240,8 @@ def main():
             print(f"[cut] {pk}: {d_pack:.3f} s at {info['start_s']:.3f} s of {c['pb_relpath']} "
                   f"({d_pb:.3f} s, score {info['score_16k']:.4f})", flush=True)
         for p in pairs:
+            if p["src_path"] not in native:      # already the original audio (NUS-48E segments)
+                continue
             p["src_pack"], p["src_path"] = p["src_path"], native[p["src_path"]]
             if p["src_path"].startswith("pb:"):
                 p["src_eval"] = p["src_path"]

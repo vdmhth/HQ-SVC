@@ -215,6 +215,16 @@ conversions already there are skipped and the timbre vectors are taken from it.
 Metrics are computed later from these files; per-pair raw values are kept so that the
 PopBuTFy and NUS-48E sets can be merged without converting again.
 
+**NUS-48E** (`05_eval_pairs_nus`, `python -m scaling.eval_pairs_nus`; GUIDELINES B5): 12
+singers, 6 F + 6 M, against the 16 F / 4 M targets of PopBuTFy and mostly male training
+data. No FreeSVC pack: the gender of each singer comes from the median WORLD F0 of its read
+files (165 Hz, exactly 6 + 6 required); the sung files are cut into 3-10 s segments at
+silences (written to `eval_pairs_nus48e/nus_clips/`, referred to as `ev:...`); per singer,
+by a salted hash, 1 source song (11 segments), 2 bank songs (centroid, <= 20 clips) and 1
+reference song (`ref20`, then other non-bank, non-source segments); every ordered pair of
+singers with 3 source segments: 396 `report` pairs, `ref20` only. `06_infer` and `07_eval`
+with `CORPUS="nus48e"` (no pack, no PopBuTFy), on the first export and the release.
+
 ## Metrics (`07_eval`)
 
 Scored with the protocol of the FreeSVC scaling evaluation, ported unchanged into
@@ -233,7 +243,10 @@ transposed by the applied key.
   `points.csv`, `slopes.csv`, `paired.csv`: 95 % cluster-bootstrap CIs over target singers,
   sign-flip tests with Holm per metric, slopes per doubling of training singers (nested
   runs) and of hours (F runs + N100), F vs N at matched hours, seed pairs, final vs
-  epoch-matched; every comparison at both reading points.
+  epoch-matched, each run vs the release; every comparison at both reading points. Column
+  `stratum`: `all`, target gender (`tgt_F`, `tgt_M`) and, when several corpora are read,
+  each corpus and corpus x target gender (step readings and trajectory within one corpus).
+  `07_eval` `OTHER_PER_PAIR` adds the other set's `per_pair.tsv`.
 - Every snapshot (trajectory over training steps): export the other 142 snapshots with
   `04_export` `STEPS="rest"` (all but the paper ones; about 34 GB, so two exports under the
   20 GB output limit, e.g. `ONLY="N000,N010,N010-s2,N025,N050,N075"` and

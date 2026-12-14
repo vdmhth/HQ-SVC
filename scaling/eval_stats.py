@@ -18,10 +18,18 @@ every checkpoint of every run (metric against training step).
   seed      N010-s2 - N010, N100-s2 - N100: run-to-run variation (differences smaller than
             this are not interpreted)
   steps     final - epoch_matched of each run (same data, more steps)
-  release   the released checkpoint, as a reference point
+  release   the released checkpoint, as a reference point; each run - release
+
+Strata (column ``stratum``): ``all``, the target singer's gender (``tgt_F``, ``tgt_M``: the
+training data are mostly male, the PopBuTFy targets mostly female) and, when several corpora
+are read together (PopBuTFy + NUS-48E), each corpus and corpus x target gender. The extra
+readings (``step...``, ``em_x...``) and the trajectory are computed only within one corpus
+(the snapshots were converted for PopBuTFy only): ``all``, ``tgt_F``, ``tgt_M`` when one
+corpus is read, else ``<corpus>`` and ``<corpus>:tgt_F|M``; every stratum is read at
+``epoch_matched`` and ``final``.
 
     python -m scaling.eval_stats --per_pair .../eval/per_pair.tsv [more.tsv ...] --out .../eval/stats \
-        [--ref_modes ref20,ref1] [--subset pair_ids.txt]
+        [--ref_modes ref20,ref1] [--subset pair_ids.txt] [--strata all|gender|full]
 """
 import argparse
 from pathlib import Path
@@ -80,12 +88,87 @@ def slope(d, metric, pts, x):
                 lo=lo, hi=hi, p=ec.signflip_p(cl), n=len(w), n_targets=len(cl))
 
 
+def analyse(d, k, reads, present, runs, tagd, points, slopes, tests):
+    """Points, slopes and paired tests of one metric at every reading."""
+    for reading, ck in reads.items():
+        fam = [r for r in NESTED if ck[r] in present]
+        pts = [ck[r] for r in fam]
+        others = [ck[r] for r in runs if r not in NESTED and ck[r] in present]
+        for r in per_point(d, k, pts + [c for c in ["release"] if c in present] + others):
+            points.append(dict(tagd, reading=reading, **r))
+        if len(fam) >= 3:
+            sl = slope(d, k, pts, [runs[r]["n_singers"] for r in fam])
+            slopes.append(dict(tagd, reading=reading, family="nested", x="training singers", runs=" ".join(fam), **sl))
+        fr = [r for r in FRACTION if ck[r] in present]
+        if len(fr) >= 3:
+            sl = slope(d, k, [ck[r] for r in fr], [runs[r]["hours"] for r in fr])
+            slopes.append(dict(tagd, reading=reading, family="fraction", x="training hours", runs=" ".join(fr), **sl))
+        block = [dict(test="vs N000", a=fam[0], b=r, **paired(d, k, ck[fam[0]], ck[r])) for r in fam[1:]]
+        block += [dict(test="singers (same hours)", a=a, b=b, **paired(d, k, ck[a], ck[b]))
+                  for a, b in SAME_HOURS if ck[a] in present and ck[b] in present]
+        block += [dict(test="seed", a=a, b=b, **paired(d, k, ck[a], ck[b]))
+                  for a, b in SEEDS if ck[a] in present and ck[b] in present]
+        add_holm(block, tests, dict(tagd, reading=reading))
+        if "release" in present:                 # each run against the released checkpoint (own Holm family)
+            add_holm([dict(test="vs release", a="release", b=r, **paired(d, k, "release", ck[r]))
+                      for r in runs if ck[r] in present], tests, dict(tagd, reading=reading))
+    if "epoch_matched" in reads and "final" in reads:
+        em, fi = reads["epoch_matched"], reads["final"]
+        add_holm([dict(test="steps (final - epoch_matched)", a=r, b=r, **paired(d, k, em[r], fi[r]))
+                  for r in runs if em[r] != fi[r] and em[r] in present and fi[r] in present],
+                 tests, dict(tagd, reading="both"))
+
+
+def add_holm(block, tests, tagd):
+    for t_, ph in zip(block, ec.holm([t_["p"] for t_ in block])):
+        tests.append(dict(tagd, **t_, p_holm=ph))
+
+
+def console_curve(points, slopes, tagd, reads, present, lab, f):
+    for reading in ("epoch_matched", "final"):
+        ck = reads[reading]
+        fam = [r for r in NESTED if ck[r] in present]
+        if not fam:
+            continue
+        pp = {p_["checkpoint"]: p_ for p_ in points if p_["reading"] == reading
+              and all(p_[x] == tagd[x] for x in tagd)}
+        sl = next((s for s in slopes if s["reading"] == reading and s["family"] == "nested"
+                   and all(s[x] == tagd[x] for x in tagd)), None)
+        print(f"{tagd['ref_mode']:<6}{reading:<14}{ec.ENC_NAME.get(tagd['encoder'], tagd['encoder']):<13}{lab:<32}"
+              + "".join(f"{f(pp[ck[r]]['mean']):>8}" for r in fam)
+              + (f"   slope {f(sl['slope'])} [{f(sl['lo'])}, {f(sl['hi'])}]" if sl else ""))
+
+
+def console_strata(points, encoder, runs):
+    """SECS / leak / idg at epoch_matched per stratum (ref20 if present)."""
+    import pandas as pd
+    P = pd.DataFrame(points)
+    if P.empty or P.stratum.nunique() < 2:
+        return
+    mode = "ref20" if (P.ref_mode == "ref20").any() else P.ref_mode.iloc[0]
+    P = P[(P.ref_mode == mode) & (P.encoder == encoder) & (P.reading == "epoch_matched")]
+    print(f"\n{mode} {ec.ENC_NAME.get(encoder, encoder)} at epoch_matched, by stratum (mean, %):")
+    for k in ("secs", "leak_gm", "idg"):
+        Q = P[P.metric == k]
+        if Q.empty:
+            continue
+        run_of = lambda c: "release" if c == "release" else c.rsplit("_step", 1)[0]
+        order = ["release"] + [r for r in runs if (Q.checkpoint.map(run_of) == r).any()]
+        print(f"  {k:<8}{'stratum':<20}{'targets':>8}" + "".join(f"{r:>9}" for r in order))
+        for st, g in Q.groupby("stratum", sort=False):
+            m = {run_of(c): v for c, v in zip(g.checkpoint, g["mean"])}
+            print(f"  {'':<8}{st:<20}{int(g.n_targets.max()):>8}"
+                  + "".join(f"{100 * m[r]:>9.1f}" if r in m else f"{'':>9}" for r in order))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--per_pair", required=True, nargs="+")
     ap.add_argument("--runs_json", default=str(SPLITS_DIR / "runs.json"))
     ap.add_argument("--ref_modes", default="ref20,ref1")
     ap.add_argument("--subset", default=None, help="file with one pair_id per line: score only these pairs")
+    ap.add_argument("--strata", default="full", choices=["all", "gender", "full"],
+                    help="all: pooled only; gender: + target gender; full: + corpus and corpus x gender")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -96,6 +179,16 @@ def main():
         df = df[df.pair_id.isin(keep)]
         print(f"subset: {df.pair_id.nunique()} pairs of {len(keep)} listed")
     df["group"] = df["corpus"] + ":" + df["target_singer"]          # bootstrap clusters = target singers
+    df["tgt_gender"] = df["condition"].str.split("->").str[1]
+    strata = [("all", None)]
+    if args.strata != "all":
+        strata += [(f"tgt_{g}", df.tgt_gender == g) for g in ("F", "M") if (df.tgt_gender == g).any()]
+    corpora = sorted(df.corpus.unique())
+    if args.strata == "full" and len(corpora) > 1:
+        strata += [(c, df.corpus == c) for c in corpora]
+        strata += [(f"{c}:tgt_{g}", (df.corpus == c) & (df.tgt_gender == g)) for c in corpora for g in ("F", "M")
+                   if ((df.corpus == c) & (df.tgt_gender == g)).any()]
+    print("strata:", ", ".join(f"{n} ({(df if m is None else df[m]).group.nunique()} targets)" for n, m in strata))
     encoders = [c[len("secs_raw_"):] for c in df.columns if c.startswith("secs_raw_")]
     runs = read_json(args.runs_json)["runs"]
     tag = lambda r, s: f"{r}_step{s:07d}"
@@ -114,77 +207,39 @@ def main():
     # one long table: metric columns per encoder become (encoder, metric) blocks; F0 metrics once
     blocks = [(e, {m: f"{m}_{e}" for m, _, _ in SPK}, SPK) for e in encoders] + [("F0", {m: m for m, _, _ in F0M}, F0M)]
     points, slopes, tests, trajectory = [], [], [], []
-    for mode in args.ref_modes.split(","):
-        dm = df[df.ref_mode == mode]
-        if dm.empty:
-            continue
-        present = set(dm.checkpoint)
-        for enc, colmap, mets in blocks:
-            d = dm.rename(columns={v: k for k, v in colmap.items()})
-            for k, lab, kind in mets:
-                if k not in d or d[k].isna().all():
-                    continue
-                f = FMT[kind]
-                for reading, ck in READ.items():
-                    fam = [r for r in NESTED if ck[r] in present]
-                    pts = [ck[r] for r in fam]
-                    for r in per_point(d, k, pts + [c for c in ["release"] if c in present] +
-                                       [ck[r] for r in runs if r not in NESTED and ck[r] in present]):
-                        points.append(dict(ref_mode=mode, encoder=enc, metric=k, reading=reading, **r))
-                    if len(fam) >= 3:
-                        sl = slope(d, k, pts, [runs[r]["n_singers"] for r in fam])
-                        slopes.append(dict(ref_mode=mode, encoder=enc, metric=k, reading=reading, family="nested",
-                                           x="training singers", runs=" ".join(fam), **sl))
-                    fr = [r for r in FRACTION if ck[r] in present]
-                    if len(fr) >= 3:
-                        sl = slope(d, k, [ck[r] for r in fr], [runs[r]["hours"] for r in fr])
-                        slopes.append(dict(ref_mode=mode, encoder=enc, metric=k, reading=reading, family="fraction",
-                                           x="training hours", runs=" ".join(fr), **sl))
-                    block = []
-                    for r in fam[1:]:
-                        block.append(dict(test="vs N000", a=fam[0], b=r, **paired(d, k, ck[fam[0]], ck[r])))
-                    for a, b in SAME_HOURS:
-                        if ck[a] in present and ck[b] in present:
-                            block.append(dict(test="singers (same hours)", a=a, b=b, **paired(d, k, ck[a], ck[b])))
-                    for a, b in SEEDS:
-                        if ck[a] in present and ck[b] in present:
-                            block.append(dict(test="seed", a=a, b=b, **paired(d, k, ck[a], ck[b])))
-                    for t_, ph in zip(block, ec.holm([t_["p"] for t_ in block])):
-                        t_["p_holm"] = ph
-                        tests.append(dict(ref_mode=mode, encoder=enc, metric=k, reading=reading, **t_))
-                    if reading == "epoch_matched" and READ["final"]:
-                        sblock = [dict(test="steps (final - epoch_matched)", a=r, b=r,
-                                       **paired(d, k, READ["epoch_matched"][r], READ["final"][r]))
-                                  for r in runs if READ["epoch_matched"][r] != READ["final"][r]
-                                  and READ["epoch_matched"][r] in present and READ["final"][r] in present]
-                        for t_, ph in zip(sblock, ec.holm([t_["p"] for t_ in sblock])):
-                            t_["p_holm"] = ph
-                            tests.append(dict(ref_mode=mode, encoder=enc, metric=k, reading="both", **t_))
-                # trajectory: every checkpoint of every run, against its step
-                run_of = {tag(r, st): (r, st) for r, v in runs.items() for st in v["snapshot_steps"]}
-                cks = sorted((c for c in present if c in run_of), key=lambda c: run_of[c])
-                for r_ in per_point(d, k, cks):
-                    rn, st = run_of[r_["checkpoint"]]
-                    trajectory.append(dict(ref_mode=mode, encoder=enc, metric=k, run=rn, step=st,
-                                           x_epoch_matched=round(st / runs[rn]["epoch_matched_step"], 4),
-                                           n_singers=runs[rn]["n_singers"], hours=runs[rn]["hours"], **r_))
-                # console summary: nested curve at both readings
-                for reading, ck in [(r, READ[r]) for r in ("epoch_matched", "final")]:
-                    fam = [r for r in NESTED if ck[r] in present]
-                    if not fam:
+    run_of = {tag(r, st): (r, st) for r, v in runs.items() for st in v["snapshot_steps"]}
+    for stratum, mask in strata:
+        ds = df if mask is None else df[mask]
+        one_corpus = ds.corpus.nunique() == 1           # steps / trajectory only within one corpus
+        reads = READ if one_corpus else {k: READ[k] for k in ("epoch_matched", "final")}
+        for mode in args.ref_modes.split(","):
+            dm = ds[ds.ref_mode == mode]
+            if dm.empty:
+                continue
+            present = set(dm.checkpoint)
+            for enc, colmap, mets in blocks:
+                d = dm.rename(columns={v: k for k, v in colmap.items()})
+                for k, lab, kind in mets:
+                    if k not in d or d[k].isna().all():
                         continue
-                    pp = {p_["checkpoint"]: p_ for p_ in points if p_["ref_mode"] == mode and p_["encoder"] == enc
-                          and p_["metric"] == k and p_["reading"] == reading}
-                    sl = next((s for s in slopes if s["ref_mode"] == mode and s["encoder"] == enc and s["metric"] == k
-                               and s["reading"] == reading and s["family"] == "nested"), None)
-                    print(f"{mode:<6}{reading:<14}{ec.ENC_NAME.get(enc, enc):<13}{lab:<32}"
-                          + "".join(f"{f(pp[ck[r]]['mean']):>8}" for r in fam)
-                          + (f"   slope {f(sl['slope'])} [{f(sl['lo'])}, {f(sl['hi'])}]" if sl else ""))
+                    tagd = dict(stratum=stratum, ref_mode=mode, encoder=enc, metric=k)
+                    analyse(d, k, reads, present, runs, tagd, points, slopes, tests)
+                    if one_corpus:                   # every checkpoint of every run, against its step
+                        cks = sorted((c for c in present if c in run_of), key=lambda c: run_of[c])
+                        for r_ in per_point(d, k, cks):
+                            rn, st = run_of[r_["checkpoint"]]
+                            trajectory.append(dict(tagd, run=rn, step=st,
+                                                   x_epoch_matched=round(st / runs[rn]["epoch_matched_step"], 4),
+                                                   n_singers=runs[rn]["n_singers"], hours=runs[rn]["hours"], **r_))
+                    if stratum == "all":
+                        console_curve(points, slopes, tagd, reads, present, lab, FMT[kind])
     pd.DataFrame(points).to_csv(out / "points.csv", index=False)
     pd.DataFrame(slopes).to_csv(out / "slopes.csv", index=False)
     pd.DataFrame(tests).to_csv(out / "paired.csv", index=False)
     tr = pd.DataFrame(trajectory)
     tr.to_csv(out / "trajectory.csv", index=False)
+    console_strata(points, encoders[0] if encoders else "F0", runs)
+    tr = tr[tr.stratum == tr.stratum.iloc[0]] if len(tr) else tr     # all, or the first corpus
     if len(tr) and tr.groupby("run").step.nunique().max() > 2:      # console: metric x step, per run
         for (mode, enc, k), t in tr[tr.metric.isin(["secs", "leak_gm", "f0_rmse_cents"])].groupby(
                 ["ref_mode", "encoder", "metric"], sort=False):
@@ -197,6 +252,7 @@ def main():
                 m = dict(zip(g.step, g["mean"]))
                 print(f"  {rn:<8}" + " " * 22 + "".join(f"{f(m[s]):>6}" if s in m else "      " for s in steps))
     sl = pd.DataFrame(slopes)
+    sl = sl[sl.stratum == (tr.stratum.iloc[0] if len(tr) else "all")] if len(sl) else sl
     if len(sl) and sl.reading.nunique() > 2:                           # console: nested slope by reading
         print("\nnested slope per doubling of singers, by reading (ref20 where present):")
         for (enc, k), g in sl[(sl.family == "nested") & sl.metric.isin(["secs", "leak_gm"])

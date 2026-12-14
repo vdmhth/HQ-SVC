@@ -159,8 +159,8 @@ def main():
     ap.add_argument("--eval_dir", required=True, help="output of scaling.eval_pairs")
     ap.add_argument("--infer_dir", required=True, nargs="+", help="one or more outputs of scaling.infer")
     ap.add_argument("--corpus", default="popbutfy")
-    ap.add_argument("--pack", required=True)
-    ap.add_argument("--pb_root", required=True)
+    ap.add_argument("--pack", default=None, help="FreeSVC inference_pack (PopBuTFy set)")
+    ap.add_argument("--pb_root", default=None, help="PopBuTFy audio (PopBuTFy set)")
     ap.add_argument("--encoders", default=",".join(ec.SPK_ENCODERS))
     ap.add_argument("--splits", default="report")
     ap.add_argument("--ref_modes", default="ref20,ref1")
@@ -188,19 +188,25 @@ def main():
     pairs = [p for p in read_tsv(ev / f"pairs_{args.corpus}.tsv") if p["split"] in args.splits.split(",")]
     refs = [r for r in read_tsv(ev / f"refs_{args.corpus}.tsv") if r["ref_mode"] in modes]
     bank_rows = read_tsv(ev / f"bank_{args.corpus}.tsv")
-    roots = {"pack": Path(args.pack), "pb": Path(args.pb_root)}
+    roots = {"pack": args.pack, "pb": args.pb_root, "ev": ev}     # ev: clips written by eval_pairs_nus
 
     def resolve(k):
         kind, rel = k.split(":", 1)
-        return roots[kind] / rel
+        assert roots[kind] is not None, f"{k}: pass --{kind if kind == 'pack' else 'pb_root'}"
+        return Path(roots[kind]) / rel
 
     # ---- bank, in the order of the FreeSVC evaluation: singers by (gender, name), clips in pick order.
     #      calibrate() draws the random centroids singer by singer, so this order fixes its numbers.
     by_singer = defaultdict(list)
     for r in sorted(bank_rows, key=lambda r: int(r["rank"])):
-        by_singer[r["singer"]].append(f"pb:{r['pb_relpath']}")
-    BANK = {x: by_singer[x] for x in sorted(by_singer, key=lambda x: (ec.gender(x), x))}
-    G = {x: ec.gender(x) for x in set(BANK) | {p["src_singer"] for p in pairs} | {p["tgt_singer"] for p in pairs}}
+        by_singer[r["singer"]].append(r.get("path") or f"pb:{r['pb_relpath']}")
+    # gender: from the pair list (NUS-48E: measured by eval_pairs_nus), else from the PopBuTFy name
+    G = {x: ec.gender(x) for x in set(by_singer) | {p["src_singer"] for p in pairs} | {p["tgt_singer"] for p in pairs}}
+    for p in pairs:
+        G[p["src_singer"]] = p.get("src_gender") or G[p["src_singer"]]
+        G[p["tgt_singer"]] = p.get("tgt_gender") or G[p["tgt_singer"]]
+    assert all(g in ("F", "M") for g in G.values()), G
+    BANK = {x: by_singer[x] for x in sorted(by_singer, key=lambda x: (G[x], x))}
     TARGETS = sorted({p["tgt_singer"] for p in pairs}, key=lambda t: (G[t], t))
     missing = [x for x in TARGETS + [p["src_singer"] for p in pairs] if x not in BANK]
     assert not missing, f"singers without a bank: {sorted(set(missing))}"
@@ -208,7 +214,7 @@ def main():
 
     # ---- outputs of the inference
     by_src = {p["pair_id"]: p["src_path"] for p in pairs}
-    rows, seen = {}, {}
+    rows, seen, other = {}, {}, 0
     for d in args.infer_dir:
         d = Path(d)
         for rp in sorted((d / "rows").glob("*.jsonl")):
@@ -217,6 +223,9 @@ def main():
                     r = json.loads(line)
                 except json.JSONDecodeError:   # cut short (session killed while writing)
                     print(f"  skipped a broken row line in {rp}", flush=True)
+                    continue
+                if r["pair_id"] not in by_src:     # another corpus (its own eval_metrics run)
+                    other += 1
                     continue
                 if r["ref_mode"] not in modes or r["split"] not in args.splits.split(","):
                     continue
@@ -229,6 +238,8 @@ def main():
                 r.setdefault("src_input", by_src[r["pair_id"]])     # the audio the conversion started from
                 rows[key], seen[key] = r, d
     ckpts = sorted({k[0] for k in rows})
+    if other:
+        log(f"{other} rows of pairs outside pairs_{args.corpus}.tsv skipped (another corpus)")
     # a (checkpoint, mode) with no output at all was not converted in that mode (e.g. the extra
     # snapshots, ref20 only): listed once; inside a converted (checkpoint, mode) every pair is expected
     done_cm = {(k[0], k[1]) for k in rows}
