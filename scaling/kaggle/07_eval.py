@@ -18,13 +18,15 @@
 # | `infer_pair_scale` (FreeSVC `inference_pack/`) | PopBuTFy `ref1` clips and cut sources | for PopBuTFy |
 # | `popbutfy` | PopBuTFy banks and source originals | for PopBuTFy |
 # | 05_eval_pairs_nus output (`eval_pairs_nus48e/`) | NUS-48E pairs, references, banks, segments | for NUS-48E |
-# | **every 06_infer output** (`infer/`): first export (22 checkpoints + release), rest A (72), rest B (70), NUS-48E (23) | the conversions | yes |
-# | earlier output(s) of this notebook (`eval/`, `eval_nus48e/`) | cached embeddings and F0 (`RESUME`); their `per_pair.tsv` fills in checkpoints whose 06 output is not attached | optional (faster) |
+# | 06_infer outputs (`infer/`) of the checkpoints not scored yet: rest A (72), rest B (70), NUS-48E (23) | the conversions | yes |
+# | **earlier output of this notebook** (`eval/`: the 22 checkpoints + release of the first export, `ref20` and `ref1`) | its `per_pair.tsv` gives the checkpoints already scored, so their 06 output (first export) is **not** attached; its caches (`emb/`, `f0/`, if present) make the bank calibration faster | yes, for the first 23 checkpoints |
 # | FreeSVC `calibration.json` | printed next to ours (`EXPECT_CALIBRATION`) | optional |
 #
-# Not needed: the checkpoint datasets (04_export), NUS-48E audio (its segments are in
-# `eval_pairs_nus48e/`). A conversion found twice with different audio stops the run; the same
-# 06 output attached twice (original and copy) is harmless.
+# Not needed: the 06 output of the first export (its scores are in the earlier `eval/`), the
+# checkpoint datasets (04_export), NUS-48E audio (its segments are in `eval_pairs_nus48e/`).
+# Attaching the first export anyway is harmless: its checkpoints are scored again and this run's
+# rows win over the earlier `per_pair.tsv`. The same 06 output attached twice (original and copy)
+# is harmless; a conversion found twice with different audio stops the run.
 #
 # ## Output
 #
@@ -36,16 +38,19 @@
 #
 # ## Expected log
 #
-# PopBuTFy: `380 pairs, 20 targets, 165 checkpoints, modes ['ref20', 'ref1']: 71440 outputs,
+# Setup: `popbutfy: 142 checkpoints converted here + 23 scored earlier = 165` and
+# `nus48e: 23 checkpoints converted here + 0 scored earlier = 23`.
+# PopBuTFy: `380 pairs, 20 targets, 142 checkpoints, modes ['ref20', 'ref1']: 53960 outputs,
 # 0 missing; 142 (checkpoint, mode) not converted` (the extra snapshots have `ref20` only).
 # NUS-48E: `396 pairs, 12 targets, 23 checkpoints, modes ['ref20']: 9108 outputs, 0 missing`.
+# Stats: 53960 + 17480 (earlier, 23 checkpoints x 380 pairs x 2 modes) + 9108 rows.
 
 # %%
 CORPORA = "auto"             # auto: every set whose 05 output is attached | "popbutfy" | "nus48e" | "popbutfy,nus48e"
 REF_MODES = {"popbutfy": "ref20,ref1", "nus48e": "ref20"}
 SPLITS = "report"
 CKPTS = "all"
-RESUME = "auto"              # auto: an earlier output of this notebook for the same set, if attached | None
+RESUME = "auto"              # auto: caches of an earlier output of this notebook for the same set, if attached | None
 EXPECT_CALIBRATION = None    # e.g. "/kaggle/input/**/en_scaling_metrics/calibration.json" (PopBuTFy)
 INFER = "/kaggle/input/**/infer/infer_meta.json"         # every 06_infer output
 EVALS = {"popbutfy": "/kaggle/input/**/eval_pairs/meta.json",          # 05_eval_pairs output
@@ -75,10 +80,13 @@ assert Path("scaling/splits/runs.json").exists(), "attach the splits dataset (ru
 infer_dirs = sorted({str(Path(p).parent) for p in glob.glob(INFER, recursive=True)})
 assert infer_dirs, "attach the 06_infer output(s)"
 print("infer outputs:")
+conv = {}                                        # set -> checkpoints converted by the attached 06 outputs
 for d in infer_dirs:
     st = json.loads((Path(d) / "STATUS.json").read_text()) if (Path(d) / "STATUS.json").exists() else {}
-    corpus = json.loads((Path(d) / "infer_meta.json").read_text()).get("corpus")
-    print(f"  {d}: {corpus}, {len(list((Path(d) / 'rows').glob('*.jsonl')))} checkpoints, state {st.get('state')}")
+    corpus = json.loads((Path(d) / "infer_meta.json").read_text()).get("corpus") or "popbutfy"
+    tags = {p.stem for p in (Path(d) / "rows").glob("*.jsonl")}
+    conv.setdefault(corpus, set()).update(tags)
+    print(f"  {d}: {corpus}, {len(tags)} checkpoints, state {st.get('state')}")
 
 found = {c: sorted(glob.glob(g, recursive=True)) for c, g in EVALS.items()}
 corpora = [c for c in EVALS if found[c]] if CORPORA == "auto" else CORPORA.split(",")
@@ -86,7 +94,8 @@ assert corpora, f"attach a 05 output (05_eval_pairs and/or 05_eval_pairs_nus): {
 for c in corpora:
     assert len(found[c]) == 1, f"{c}: expected one 05 output, found {found[c]}"
 
-# earlier outputs of this notebook (calibration.json written by eval_metrics names its set)
+# earlier outputs of this notebook (calibration.json written by eval_metrics names its set):
+# the stats read their per_pair.tsv; RESUME copies the caches of the one with the most
 earlier = {}
 for p in glob.glob("/kaggle/input/**/calibration.json", recursive=True):
     try:
@@ -94,11 +103,23 @@ for p in glob.glob("/kaggle/input/**/calibration.json", recursive=True):
     except Exception:
         continue
     d = Path(p).parent
-    if cal.get("corpus") in EVALS and (d / "emb").is_dir():
+    if cal.get("corpus") in EVALS and (d / "per_pair.tsv").exists():
         earlier.setdefault(cal["corpus"], []).append(d)
-for c, ds in earlier.items():                    # several: the one with the most cached checkpoints
-    earlier[c] = sorted(ds, key=lambda d: -len(list((d / "emb").rglob("*.npz"))))
+n_npz = lambda d: len(list((d / "emb").rglob("*.npz"))) if (d / "emb").is_dir() else 0
+for c, ds in earlier.items():
+    earlier[c] = sorted(ds, key=lambda d: -n_npz(d))
 print("sets:", corpora, "| earlier outputs:", {c: [str(d) for d in v] for c, v in earlier.items()})
+
+import csv
+for c in corpora:                                # which checkpoints the stats will have, and from where
+    old = set()
+    for d in earlier.get(c, []):
+        with open(d / "per_pair.tsv", encoding="utf-8") as f:
+            old |= {r["checkpoint"] for r in csv.DictReader(f, delimiter="\t")}
+    new = conv.get(c, set())
+    print(f"{c}: {len(new)} checkpoints converted here + {len(old - new)} scored earlier = {len(new | old)}")
+    if c == "popbutfy" and "release" not in new | old:
+        print("  WARNING: no 'release' checkpoint: attach the earlier 07 output (eval/) or the first 06 export")
 
 # %%
 OUTS = {}
@@ -110,7 +131,7 @@ for c in corpora:
            f"--ref_modes {REF_MODES[c]} --splits {SPLITS} --ckpts {CKPTS} --out {out}")
     if HUB.exists():
         cmd += f" --torch_hub {HUB}"
-    if RESUME == "auto" and earlier.get(c):
+    if RESUME == "auto" and earlier.get(c) and n_npz(earlier[c][0]):
         cmd += f" --resume_from {earlier[c][0]}"
     if EXPECT_CALIBRATION and c == "popbutfy":
         cmd += f" --expect_calibration {find_one(EXPECT_CALIBRATION)}"
