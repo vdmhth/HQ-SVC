@@ -228,3 +228,12 @@ transposed by the applied key.
   sign-flip tests with Holm per metric, slopes per doubling of training singers (nested
   runs) and of hours (F runs + N100), F vs N at matched hours, seed pairs, final vs
   epoch-matched; every comparison at both reading points.
+- Every snapshot (trajectory over training steps): export the other 142 snapshots with
+  `04_export` `STEPS="rest"` (all but the paper ones; about 34 GB, so two exports under the
+  20 GB output limit, e.g. `ONLY="N000,N010,N010-s2,N025,N050,N075"` and
+  `ONLY="N100,N100-s2,F010,F025,F050,F075"`), convert each with `06_infer`
+  `CKPTS="exported"` (no second copy of the release) and `REF_MODES="ref20"`,
+  `SPLITS="report"`, then attach every 06 output to `07_eval`. `eval_stats` then also reads
+  the families at every common step (`step025k` ... `step225k`, same compute) and at 1/4,
+  1/2, 3/4 of the epoch-matched step (`em_x0.25` ..., same epochs), and writes
+  `trajectory.csv` (every checkpoint of every run against its step).

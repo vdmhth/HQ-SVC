@@ -14,7 +14,7 @@
 # `rows/<checkpoint>.jsonl`, `targets.npz`, `infer_meta.json`, `STATUS.json`.
 
 # %%
-CKPTS = "all"                # all | release | e.g. "N000_step0047506,N000_step0250000"
+CKPTS = "all"                # all | exported (all but the release) | release | e.g. "N000_step0047506,N000_step0250000"
 REF_MODES = "ref20,ref1"
 SPLITS = "report,monitor"
 RESUME_FROM = None           # e.g. "/kaggle/input/**/hqsvc-infer/infer"

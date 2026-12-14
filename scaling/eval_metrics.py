@@ -225,10 +225,14 @@ def main():
                 r.setdefault("src_input", by_src[r["pair_id"]])     # the audio the conversion started from
                 rows[key], seen[key] = r, d
     ckpts = sorted({k[0] for k in rows})
-    want = {(c, m, p["pair_id"]) for c in ckpts for m in modes for p in pairs}
+    # a (checkpoint, mode) with no output at all was not converted in that mode (e.g. the extra
+    # snapshots, ref20 only): listed once; inside a converted (checkpoint, mode) every pair is expected
+    done_cm = {(k[0], k[1]) for k in rows}
+    not_converted = sorted((c, m) for c in ckpts for m in modes if (c, m) not in done_cm)
+    want = {(c, m, p["pair_id"]) for c, m in done_cm for p in pairs}
     gaps = sorted(want - set(rows))
     log(f"{len(pairs)} pairs, {len(TARGETS)} targets, {len(ckpts)} checkpoints, modes {modes}: "
-        f"{len(rows)} outputs, {len(gaps)} missing")
+        f"{len(rows)} outputs, {len(gaps)} missing; {len(not_converted)} (checkpoint, mode) not converted")
     for g in gaps[:10]:
         print("  missing:", g)
 
@@ -321,7 +325,7 @@ def main():
     write_tsv(out / "per_pair.tsv", [{k: r.get(k, "") for k in cols} for r in table], cols)
     write_json_atomic(out / "meta.json", dict(
         corpus=args.corpus, splits=args.splits, ref_modes=modes, encoders=encoders, checkpoints=ckpts,
-        n_rows=len(table), missing_outputs=[list(g) for g in gaps], eval_pairs_meta=ev_meta,
+        n_rows=len(table), missing_outputs=[list(g) for g in gaps], not_converted=[list(x) for x in not_converted], eval_pairs_meta=ev_meta,
         f0=dict(tracker="pyworld dio + stonemask", sr=ec.SR, hop_ms=ec.HOP_MS, f0_range=[65.0, 1100.0]),
         guard=dict(dur_ratio=GUARD_DUR_RATIO, silent_db=GUARD_SILENT_DB), env=env_info(), git=git_info()))
     log(f"wrote {len(table)} rows to {out / 'per_pair.tsv'}")

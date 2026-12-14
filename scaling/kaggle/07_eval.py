@@ -64,3 +64,11 @@ sh(f"python -m scaling.eval_stats --per_pair /kaggle/working/eval/per_pair.tsv -
 
 # %%
 sh("ls -la /kaggle/working/eval /kaggle/working/eval/stats && du -sh /kaggle/working/eval")
+
+# %%
+# download links (interactive session): results only (small), and everything incl. the caches
+from IPython.display import FileLink, display
+os.chdir("/kaggle/working")
+sh("rm -f eval_results.zip eval_full.zip")
+sh("zip -qr eval_results.zip eval -x 'eval/emb/*' 'eval/f0/*' && zip -qr eval_full.zip eval && ls -la *.zip")
+display(FileLink("eval_results.zip"), FileLink("eval_full.zip"))

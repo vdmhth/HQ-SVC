@@ -27,7 +27,7 @@ for whole files and the pack clip for cut ones; ``src_audio`` is what was conver
 
     python -m scaling.infer --eval_dir .../eval_pairs --pack .../inference_pack \
         --pb_root .../popbutfy/data --ckpt_dir .../export --pretrain_dir .../pretrain \
-        --out /kaggle/working/infer [--ckpts all|release|N000_step0047506,...] \
+        --out /kaggle/working/infer [--ckpts all|exported|release|N000_step0047506,...] \
         [--ref_modes ref20,ref1] [--splits report,monitor] [--resume_from DIR] [--deadline_unix T]
 
 Output ``<out>/``:
@@ -71,6 +71,8 @@ def list_checkpoints(ckpt_dir, pretrain_dir, want):
     ck["release"] = (Path(pretrain_dir) / RELEASE_FILE, rel_sha, True)
     if want == "all":
         return ck
+    if want == "exported":                       # the export's checkpoints, without the release
+        return {t: v for t, v in ck.items() if t != "release"}
     tags = [t for t in want.split(",") if t]
     bad = [t for t in tags if t not in ck]
     if bad:
@@ -140,7 +142,8 @@ def main():
     ap.add_argument("--pb_root", required=True)
     ap.add_argument("--ckpt_dir", default=None, help="output of 04_export (index.json)")
     ap.add_argument("--pretrain_dir", required=True)
-    ap.add_argument("--ckpts", default="all", help="all | release | comma-separated tags, e.g. N000_step0047506")
+    ap.add_argument("--ckpts", default="all",
+                    help="all | exported (all but the release) | release | comma-separated tags, e.g. N000_step0047506")
     ap.add_argument("--ref_modes", default="ref20,ref1")
     ap.add_argument("--splits", default="report,monitor")
     ap.add_argument("--out", required=True)

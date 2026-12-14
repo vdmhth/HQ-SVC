@@ -6,6 +6,10 @@ with a sign-flip test, Holm within each metric, least-squares slopes per doublin
 
 Every comparison is read at both points of every run (GUIDELINES 6.5): ``epoch_matched``
 (E* epochs, main) and ``final`` (250k steps); a conclusion needs the same order at both.
+When more snapshots were converted (04_export ``rest``), the same families are also read at
+every common step (``step025k`` ... ``step225k``: same compute) and at 1/4, 1/2, 3/4 of the
+epoch-matched step (``em_x0.25`` ...: same number of epochs), and ``trajectory.csv`` holds
+every checkpoint of every run (metric against training step).
 
   nested    N000 N010 N025 N050 N075 N100: curve, slope per doubling of training singers
             (3 ... 49, base singers included), each point vs N000
@@ -97,17 +101,24 @@ def main():
     tag = lambda r, s: f"{r}_step{s:07d}"
     READ = {"epoch_matched": {r: tag(r, v["epoch_matched_step"]) for r, v in runs.items()},
             "final": {r: tag(r, v["steps"]) for r, v in runs.items()}}
-    present = set(df.checkpoint)
+    final = {v["steps"] for v in runs.values()}
+    common = sorted(set.intersection(*(set(v["snapshot_steps"]) for v in runs.values())) - final)
+    extra = {f"step{s // 1000:03d}k": {r: tag(r, s) for r in runs} for s in common if s % 1000 == 0}
+    for frac in (0.25, 0.5, 0.75):
+        extra[f"em_x{frac}"] = {r: tag(r, round(v["epoch_matched_step"] * frac)) for r, v in runs.items()}
+    all_present = set(df.checkpoint)
+    READ.update({k: v for k, v in extra.items() if set(v.values()) & all_present})
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
     # one long table: metric columns per encoder become (encoder, metric) blocks; F0 metrics once
     blocks = [(e, {m: f"{m}_{e}" for m, _, _ in SPK}, SPK) for e in encoders] + [("F0", {m: m for m, _, _ in F0M}, F0M)]
-    points, slopes, tests = [], [], []
+    points, slopes, tests, trajectory = [], [], [], []
     for mode in args.ref_modes.split(","):
         dm = df[df.ref_mode == mode]
         if dm.empty:
             continue
+        present = set(dm.checkpoint)
         for enc, colmap, mets in blocks:
             d = dm.rename(columns={v: k for k, v in colmap.items()})
             for k, lab, kind in mets:
@@ -141,7 +152,7 @@ def main():
                     for t_, ph in zip(block, ec.holm([t_["p"] for t_ in block])):
                         t_["p_holm"] = ph
                         tests.append(dict(ref_mode=mode, encoder=enc, metric=k, reading=reading, **t_))
-                    if reading == "epoch_matched":
+                    if reading == "epoch_matched" and READ["final"]:
                         sblock = [dict(test="steps (final - epoch_matched)", a=r, b=r,
                                        **paired(d, k, READ["epoch_matched"][r], READ["final"][r]))
                                   for r in runs if READ["epoch_matched"][r] != READ["final"][r]
@@ -149,8 +160,16 @@ def main():
                         for t_, ph in zip(sblock, ec.holm([t_["p"] for t_ in sblock])):
                             t_["p_holm"] = ph
                             tests.append(dict(ref_mode=mode, encoder=enc, metric=k, reading="both", **t_))
+                # trajectory: every checkpoint of every run, against its step
+                run_of = {tag(r, st): (r, st) for r, v in runs.items() for st in v["snapshot_steps"]}
+                cks = sorted((c for c in present if c in run_of), key=lambda c: run_of[c])
+                for r_ in per_point(d, k, cks):
+                    rn, st = run_of[r_["checkpoint"]]
+                    trajectory.append(dict(ref_mode=mode, encoder=enc, metric=k, run=rn, step=st,
+                                           x_epoch_matched=round(st / runs[rn]["epoch_matched_step"], 4),
+                                           n_singers=runs[rn]["n_singers"], hours=runs[rn]["hours"], **r_))
                 # console summary: nested curve at both readings
-                for reading, ck in READ.items():
+                for reading, ck in [(r, READ[r]) for r in ("epoch_matched", "final")]:
                     fam = [r for r in NESTED if ck[r] in present]
                     if not fam:
                         continue
@@ -164,7 +183,28 @@ def main():
     pd.DataFrame(points).to_csv(out / "points.csv", index=False)
     pd.DataFrame(slopes).to_csv(out / "slopes.csv", index=False)
     pd.DataFrame(tests).to_csv(out / "paired.csv", index=False)
-    print(f"wrote {len(points)} points, {len(slopes)} slopes, {len(tests)} paired tests to {out}")
+    tr = pd.DataFrame(trajectory)
+    tr.to_csv(out / "trajectory.csv", index=False)
+    if len(tr) and tr.groupby("run").step.nunique().max() > 2:      # console: metric x step, per run
+        for (mode, enc, k), t in tr[tr.metric.isin(["secs", "leak_gm", "f0_rmse_cents"])].groupby(
+                ["ref_mode", "encoder", "metric"], sort=False):
+            if enc not in ("F0", encoders[0]):
+                continue
+            f = FMT[dict((m, kd) for m, _, kd in SPK + F0M)[k]]
+            steps = sorted(t.step.unique())
+            print(f"\n{mode} {ec.ENC_NAME.get(enc, enc)} {k} by step (k):" + "".join(f"{s // 1000:>6}" for s in steps))
+            for rn, g in t.groupby("run"):
+                m = dict(zip(g.step, g["mean"]))
+                print(f"  {rn:<8}" + " " * 22 + "".join(f"{f(m[s]):>6}" if s in m else "      " for s in steps))
+    sl = pd.DataFrame(slopes)
+    if len(sl) and sl.reading.nunique() > 2:                           # console: nested slope by reading
+        print("\nnested slope per doubling of singers, by reading (ref20 where present):")
+        for (enc, k), g in sl[(sl.family == "nested") & sl.metric.isin(["secs", "leak_gm"])
+                              & (sl.ref_mode == sl.ref_mode.iloc[0])].groupby(["encoder", "metric"], sort=False):
+            print(f"  {ec.ENC_NAME.get(enc, enc):<13}{k:<9}" + "  ".join(
+                f"{r.reading}: {100 * r.slope:+.1f} [{100 * r.lo:+.1f},{100 * r.hi:+.1f}]" for r in g.itertuples()))
+    print(f"wrote {len(points)} points, {len(slopes)} slopes, {len(tests)} paired tests, "
+          f"{len(trajectory)} trajectory points to {out}")
 
 
 if __name__ == "__main__":

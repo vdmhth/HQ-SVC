@@ -9,7 +9,7 @@ loads: each exported file is loaded back through ``load_hq_svc`` itself and comp
 tensor by tensor with the snapshot.
 
     python -m scaling.export_checkpoints --runs_root /kaggle/input [ROOT ...] --out /kaggle/working \
-        [--steps paper|final|epoch_matched|grid|all|25000,50000] [--raw_steps none|...] [--only N010,N100] \
+        [--steps paper|final|epoch_matched|grid|all|rest|25000,50000] [--raw_steps none|...] [--only N010,N100] \
         [--code_commit 20df7a5] [--assets_manifest .../assets/manifest.json]
 
 Steps:
@@ -18,6 +18,7 @@ Steps:
   epoch_matched  epoch-matched step (N100: 250k)
   grid           every 25k (25k ... 250k)
   all            every snapshot of the run (fixed grid + 1/4, 1/2, 3/4 of epoch-matched)
+  rest           every snapshot except the paper ones (all - paper: the trajectory over steps)
   a,b,c          these steps
 
 Output ``<out>/<run>/`` keeps the run directory's own layout:
@@ -70,6 +71,8 @@ def wanted_steps(run, spec):
         return [s for s in have if s % 25_000 == 0]
     if spec == "all":
         return list(have)
+    if spec == "rest":
+        return [s for s in have if s not in {run["epoch_matched_step"], run["steps"]}]
     steps = sorted({int(s) for s in spec.split(",") if s.strip()})
     bad = [s for s in steps if s not in have]
     if bad:

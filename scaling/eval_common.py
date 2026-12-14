@@ -338,7 +338,13 @@ def boot_ci(d, n=None, seed=None):
     if len(s) < 2:
         return float("nan"), float("nan")
     rng = np.random.default_rng(SEED if seed is None else seed)
-    bs = [np.mean([v for x in rng.choice(s, len(s)) for v in d[x]]) for _ in range(n or N_BOOT)]
+    # same draws as the FreeSVC notebook (rng.choice of len(s) clusters, once per resample);
+    # the resample mean from cluster sums and counts instead of a concatenated list (same value
+    # up to float rounding, ~5x faster)
+    idx = np.stack([rng.choice(len(s), len(s)) for _ in range(n or N_BOOT)])
+    sums = np.array([float(np.sum(d[x])) for x in s])
+    cnt = np.array([len(d[x]) for x in s])
+    bs = sums[idx].sum(1) / cnt[idx].sum(1)
     return float(np.percentile(bs, 2.5)), float(np.percentile(bs, 97.5))
 
 

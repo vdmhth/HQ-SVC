@@ -18,7 +18,7 @@
 # Kaggle keeps at most ~19 GB per output: latest.pt and the other snapshots stay behind.
 
 # %%
-STEPS = "paper"              # inference checkpoints: paper (epoch-matched + 250k) | final | grid | all | "25000,50000"
+STEPS = "paper"              # inference checkpoints: paper (epoch-matched + 250k) | final | grid | all | rest (all - paper) | "25000,50000"
 RAW_STEPS = "none"           # raw snapshots to keep as well: none | paper | grid | ... (paper ones hold the optimizer, ~3x)
 ONLY = None                  # e.g. "N010,N100"; None = every run found
 SOURCES = []                 # optional: ["owner/notebook-slug/versions/N", ...]
