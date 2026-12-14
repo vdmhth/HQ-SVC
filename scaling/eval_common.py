@@ -164,6 +164,35 @@ def build_banks(popbutfy_root, singers, probes, log=print):
 
 
 # ----------------------------------------------------------------------------- speaker encoders
+LOCAL_HUB = None      # set by use_local_hub(): a torch.hub cache made by 00_assets (offline)
+
+
+def hub_weight_file(name):
+    """File name the hub entry downloads into <hub>/checkpoints (both hubconfs: model-dataset-train_type.pt)."""
+    kw = ENC_HUB[name]["kwargs"]
+    return f"{kw['model_name']}-{kw.get('dataset', 'vox2')}-{kw['train_type']}.pt"
+
+
+def hub_repo_dir(hub, name):
+    owner, repo = ENC_HUB[name]["repo"].split("/")
+    found = sorted(Path(hub).glob(f"{owner}_{repo}_*"))
+    assert len(found) == 1, f"{hub}: expected one {owner}_{repo}_<branch> folder, found {[p.name for p in found]}"
+    return found[0]
+
+
+def use_local_hub(hub):
+    """Load the encoders from a torch.hub cache (code + weights) without any download."""
+    global LOCAL_HUB
+    import torch
+    hub = Path(hub)
+    for name in ENC_HUB:
+        hub_repo_dir(hub, name)
+        w = hub / "checkpoints" / hub_weight_file(name)
+        assert w.exists(), f"{w} missing: rerun 00_assets"
+    torch.hub.set_dir(str(hub))
+    LOCAL_HUB = hub
+
+
 def make_encoder(name, dev):
     import os
     import torch
@@ -176,7 +205,10 @@ def make_encoder(name, dev):
             return unit(W @ np.log1p(np.abs(np.fft.rfft(fr, axis=1))).mean(0))
         return fake
     h = ENC_HUB[name]
-    m = torch.hub.load(h["repo"], h["entry"], trust_repo=True, **h["kwargs"])
+    if LOCAL_HUB is not None:
+        m = torch.hub.load(str(hub_repo_dir(LOCAL_HUB, name)), h["entry"], source="local", **h["kwargs"])
+    else:
+        m = torch.hub.load(h["repo"], h["entry"], trust_repo=True, **h["kwargs"])
     m = m.eval().to(dev)
 
     @torch.no_grad()

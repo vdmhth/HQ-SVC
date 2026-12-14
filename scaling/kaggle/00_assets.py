@@ -3,8 +3,10 @@
 #
 # Downloads everything the offline notebooks need into `/kaggle/working/assets`:
 # the code at a fixed commit, the pretrained files of the HQ-SVC release (FACodec,
-# RMVPE, NSF-HiFiGAN, released checkpoint), two pure-Python wheels and pyworld. Save the
-# version and attach its output to every other notebook as `hqsvc-scaling-assets`.
+# RMVPE, NSF-HiFiGAN, released checkpoint), two pure-Python wheels, a pyworld wheel built for
+# this image, and the torch.hub cache of the two speaker encoders of 07_eval (ReDimNet-b6,
+# ReDimNet2-b6: code and weights), so that 05-07 run offline. Save the version and attach its
+# output to every other notebook as `hqsvc-scaling-assets`.
 
 # %%
 REPO_URL = "https://github.com/vdmhth/HQ-SVC.git"
@@ -44,12 +46,41 @@ print("code commit", commit)
 
 # wheels
 sh(f"pip download --no-deps -d {OUT}/wheels " + " ".join(WHEELS))
-# pyworld: WORLD F0 for the Eq. 6 transpose and the pitch metrics (eval only); compiled, so
-# a binary wheel for this image. Not fatal: 05_eval_pairs can also install it online.
+# pyworld: WORLD F0 for the Eq. 6 transpose and the pitch metrics (eval only); compiled: a
+# binary wheel from PyPI if there is one for this Python, else built here from the sdist
+# (the offline notebooks run on the same image).
 try:
     sh(f"pip download --no-deps --only-binary=:all: -d {OUT}/wheels {PYWORLD}")
 except subprocess.CalledProcessError as e:
-    print("pyworld wheel not available:", e.stderr[-300:])
+    print("no pyworld binary wheel on PyPI, building it:", e.stderr[-200:].strip())
+    sh(f"pip wheel --no-deps -w {OUT}/wheels {PYWORLD}")
+assert list((OUT / "wheels").glob("pyworld-*.whl")), "no pyworld wheel"
+sh(f"pip install --no-index --no-deps --find-links {OUT}/wheels pyworld -q")
+print("pyworld", sh("python -c 'import pyworld; print(pyworld.__version__)'"))
+
+# speaker encoders of 07_eval: torch.hub cache (repo code + weights), loaded offline with
+# --torch_hub (scaling.eval_common.use_local_hub)
+import sys
+import torch
+sys.path.insert(0, str(OUT / "HQ-SVC"))
+from scaling.eval_common import ENC_HUB, hub_repo_dir, hub_weight_file
+HUB = OUT / "torch_hub"
+torch.hub.set_dir(str(HUB))
+hub = {}
+for name, h in ENC_HUB.items():
+    owner, repo = h["repo"].split("/")
+    tmp = HUB / f"_clone_{repo}"
+    sh(f"git clone --depth 1 https://github.com/{h['repo']}.git {tmp}")    # default branch
+    enc_commit = sh(f"git -C {tmp} rev-parse HEAD")
+    shutil.rmtree(tmp / ".git")
+    tmp.rename(HUB / f"{owner}_{repo}_{enc_commit[:12]}")
+    d = hub_repo_dir(HUB, name)
+    torch.hub.load(str(d), h["entry"], source="local", **h["kwargs"])     # downloads the weights
+    w = HUB / "checkpoints" / hub_weight_file(name)
+    hub[name] = dict(repo=h["repo"], dir=d.name, commit=enc_commit, weights=w.name, sha256=sha256(w))
+    print(name, hub[name])
+for p in list(HUB.rglob("__pycache__")):
+    shutil.rmtree(p)
 
 # pretrained files of the release
 from huggingface_hub import HfApi, snapshot_download
@@ -67,5 +98,5 @@ assert need <= set(files), need - set(files)
 (OUT / "manifest.json").write_text(json.dumps(dict(
     code={"repo": REPO_URL, "ref": REF, "commit": commit},
     hf={"repo": HF_REPO, "revision": rev, "sha256": files},
-    wheels=sorted(p.name for p in (OUT / "wheels").iterdir())), indent=2))
+    wheels=sorted(p.name for p in (OUT / "wheels").iterdir()), torch_hub=hub), indent=2))
 print(sh(f"du -sh {OUT}"))

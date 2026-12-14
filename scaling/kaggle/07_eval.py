@@ -1,9 +1,9 @@
 # %% [markdown]
-# # HQ-SVC scaling · 07 eval (GPU, Internet ON)
+# # HQ-SVC scaling · 07 eval (GPU, offline)
 #
 # Scores every conversion of 06_infer with the protocol of the FreeSVC evaluation
-# (`scaling/eval_common.py`): ReDimNet-b6 and ReDimNet2-b6 (downloaded by torch.hub, hence
-# Internet), calibration on the reference banks of 05_eval_pairs, WORLD F0 against the source
+# (`scaling/eval_common.py`): ReDimNet-b6 and ReDimNet2-b6 (code and weights from the
+# torch.hub cache of the assets, `assets/torch_hub/`: no Internet), calibration on the reference banks of 05_eval_pairs, WORLD F0 against the source
 # transposed by the pair's key. `scaling/eval_metrics.py` writes raw per-pair values and
 # caches; `scaling/eval_stats.py` then computes the curves, slopes and paired tests.
 #
@@ -31,9 +31,15 @@ PB = "/kaggle/input/**/popbutfy/data"
 
 # %%
 if not glob.glob(f"{ASSETS}/wheels/pyworld-*.whl"):
+    print("no pyworld wheel in the assets: installing from PyPI (needs Internet ON; rerun 00_assets)")
     sh("pip install pyworld==0.3.5 -q")
 else:
     sh(f"pip install --no-index --no-deps --find-links {ASSETS}/wheels pyworld -q")
+HUB = ASSETS / "torch_hub"
+if HUB.exists():
+    print("speaker encoders from", HUB, json.loads((ASSETS / "manifest.json").read_text()).get("torch_hub"))
+else:
+    print("no torch_hub in the assets: encoders downloaded by torch.hub (needs Internet ON; rerun 00_assets)")
 import importlib; importlib.import_module("pyworld")
 assert Path("scaling/splits/runs.json").exists(), "attach the splits dataset (runs.json)"
 infer_dirs = sorted(str(Path(p).parent) for p in glob.glob(INFER, recursive=True))
@@ -44,6 +50,8 @@ assert infer_dirs, "attach the 06_infer output(s)"
 cmd = (f"python -m scaling.eval_metrics --eval_dir {find_one(EVAL).parent} --infer_dir {' '.join(infer_dirs)} "
        f"--pack {find_one(PACK).parent} --pb_root {find_one(PB)} --ref_modes {REF_MODES} --splits {SPLITS} "
        f"--ckpts {CKPTS} --out /kaggle/working/eval")
+if HUB.exists():
+    cmd += f" --torch_hub {HUB}"
 if RESUME_FROM:
     cmd += f" --resume_from {find_one(RESUME_FROM)}"
 if EXPECT_CALIBRATION:

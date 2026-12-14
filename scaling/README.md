@@ -218,7 +218,8 @@ centroids, 20 splits: ceiling, floor, gender-matched floors), ReDimNet-b6 (vox2,
 ReDimNet2-b6 (`lm`) via torch.hub, WORLD F0 (16 kHz, 10 ms, 65-1100 Hz) against the source
 transposed by the applied key.
 
-- `eval_metrics` (GPU, Internet for torch.hub) writes raw values per file and per pair:
+- `eval_metrics` (GPU; offline with `--torch_hub`: the torch.hub cache of both encoders,
+  code and weights, that `00_assets` saves in `assets/torch_hub/`) writes raw values per file and per pair:
   embeddings of every real clip and output, F0 contours, `calibration.json`,
   `centroids.npz` and `per_pair.tsv` (raw cosines, SECS, leakage pooled and gender-matched,
   same-gender ID, F0 metrics, output checks). Caches are keyed by wav sha256 and reused.

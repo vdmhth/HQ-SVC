@@ -1,4 +1,4 @@
-"""Objective metrics of every conversion, per pair, raw (Kaggle GPU + Internet; GUIDELINES 9.1).
+"""Objective metrics of every conversion, per pair, raw (Kaggle GPU; GUIDELINES 9.1).
 
 Protocol of the FreeSVC scaling evaluation (``scaling.eval_common``): reference banks from
 ``eval_pairs``, calibration on the banks (K-clip centroids, 20 splits), ReDimNet-b6 and
@@ -170,7 +170,11 @@ def main():
     ap.add_argument("--expect_calibration", default=None, help="calibration.json of the FreeSVC evaluation, to compare")
     ap.add_argument("--f0_workers", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--torch_hub", default=None,
+                    help="torch.hub cache of 00_assets (encoder code + weights): no download, no Internet")
     args = ap.parse_args()
+    if args.torch_hub:
+        ec.use_local_hub(args.torch_hub)
 
     out = Path(args.out)
     if args.resume_from and not (out / "emb").exists():
@@ -254,7 +258,7 @@ def main():
     write_json_atomic(out / "calibration.json", dict(
         corpus=args.corpus, encoders={e: dict(ec.ENC_HUB[e], name=ec.ENC_NAME[e]) for e in encoders},
         calibration=calib, K=K, splits=ec.SPLITS, seed=ec.SEED, bank_sha256=bank_sha,
-        hub_weights_sha256=ec.hub_weights_sha256()))
+        hub_weights_sha256=ec.hub_weights_sha256(), torch_hub=args.torch_hub or "online"))
     np.savez(out / "centroids.npz", **{f"{e}/singers": np.array(sorted(CMs[e])) for e in encoders},
              **{f"{e}/centroids": np.stack([CMs[e][s] for s in sorted(CMs[e])]) for e in encoders})
 
