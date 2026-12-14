@@ -200,11 +200,17 @@ so results can be compared pair by pair.
    >= 0.99 at 16 kHz) into `infer/inputs/`.
 
 ```
-infer/wavs/<checkpoint>/<ref_mode>/<split>/<source>__<target>.wav   16-bit, 44.1 kHz
+infer/wavs/<checkpoint>/<ref_mode>/<split>/<source>__<target>.flac  16-bit, 44.1 kHz
 infer/rows/<checkpoint>.jsonl   per (ref_mode, pair): wav sha256, key, seed, peak, clipping
 infer/targets.npz               timbre vector of every (ref_mode, target singer)
 infer/inputs/, inputs.json      segments cut from the originals, pack clip -> input mapping
 ```
+
+Outputs are FLAC (`--format`; the same 16-bit samples as a wav, about half the size; the
+first 22 checkpoints were converted to wav, which reads the same). `/kaggle/working` holds
+about 20 GB: at `MAX_GB` (18) the session stops cleanly with state `full`; save it and run
+again with that output attached and matched by `SKIP_FROM` (not `RESUME_FROM`, which copies):
+conversions already there are skipped and the timbre vectors are taken from it.
 
 Metrics are computed later from these files; per-pair raw values are kept so that the
 PopBuTFy and NUS-48E sets can be merged without converting again.
@@ -233,7 +239,8 @@ transposed by the applied key.
   20 GB output limit, e.g. `ONLY="N000,N010,N010-s2,N025,N050,N075"` and
   `ONLY="N100,N100-s2,F010,F025,F050,F075"`), convert each with `06_infer`
   `CKPTS="exported"` (no second copy of the release) and `REF_MODES="ref20"`,
-  `SPLITS="report"`, then attach every 06 output to `07_eval`. `eval_stats` then also reads
+  `SPLITS="report"` (one export may need two 06 sessions: `SKIP_FROM`), then attach every
+  06 output to `07_eval`. `eval_stats` then also reads
   the families at every common step (`step025k` ... `step225k`, same compute) and at 1/4,
   1/2, 3/4 of the epoch-matched step (`em_x0.25` ..., same epochs), and writes
   `trajectory.csv` (every checkpoint of every run against its step).

@@ -28,10 +28,17 @@ for whole files and the pack clip for cut ones; ``src_audio`` is what was conver
     python -m scaling.infer --eval_dir .../eval_pairs --pack .../inference_pack \
         --pb_root .../popbutfy/data --ckpt_dir .../export --pretrain_dir .../pretrain \
         --out /kaggle/working/infer [--ckpts all|exported|release|N000_step0047506,...] \
-        [--ref_modes ref20,ref1] [--splits report,monitor] [--resume_from DIR] [--deadline_unix T]
+        [--ref_modes ref20,ref1] [--splits report,monitor] [--resume_from DIR] [--deadline_unix T] \
+        [--format flac|wav] [--max_gb 18] [--skip_from DIR ...]
+
+Disk: Kaggle's /kaggle/working holds ~20 GB. ``--format flac`` (default) stores the same 16-bit
+samples as the wav at about half the size. ``--max_gb`` stops the session cleanly (state "full")
+before the output passes that size; the rest goes in a new session started with
+``--skip_from <previous outputs>``: conversions present there are skipped (not copied) and the
+timbre vectors are taken from there, so the outputs of all sessions are evaluated together.
 
 Output ``<out>/``:
-  wavs/<checkpoint>/<ref_mode>/<split>/<source>__<target>.wav   16-bit, 44.1 kHz
+  wavs/<checkpoint>/<ref_mode>/<split>/<source>__<target>.flac  16-bit, 44.1 kHz (.wav with --format wav)
   rows/<checkpoint>.jsonl     one line per (ref_mode, pair): wav, sha256, key, seed, peak, ...
   targets.npz                 the timbre vector used for every (ref_mode, target singer)
   inputs/, inputs.json        segments cut from the originals (native input) and the mapping
@@ -149,6 +156,10 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--input_audio", default="native", choices=["native", "pack"])
     ap.add_argument("--resume_from", default=None)
+    ap.add_argument("--skip_from", nargs="*", default=[],
+                    help="earlier infer outputs: conversions present there are skipped, their timbre vectors reused")
+    ap.add_argument("--format", default="flac", choices=["flac", "wav"])
+    ap.add_argument("--max_gb", type=float, default=None, help="stop (state 'full') before <out> passes this size")
     ap.add_argument("--deadline_unix", type=float, default=None)
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
@@ -186,6 +197,11 @@ def main():
             assert old[k] == meta[k], f"resumed output was made with another {k}"
         sessions = old.get("sessions", [])
     write_json_atomic(meta_path, dict(meta, sessions=sessions))
+    skip_dirs = [Path(d) for d in args.skip_from]
+    for d in skip_dirs:
+        old = read_json(d / "infer_meta.json")
+        for k in ("pairs_sha256", "refs_sha256", "infer", "model", "seed", "input_audio"):
+            assert old[k] == meta[k], f"--skip_from {d} was made with another {k}"
 
     def resolve(p):
         kind, rel = p.split(":", 1)
@@ -255,14 +271,39 @@ def main():
             targets[(mode, t)] = spk
     npz = {f"{m}/{t}": v.numpy() for (m, t), v in targets.items()}
     timbre_diff = None
-    if (out / "targets.npz").exists():           # resumed: keep the timbre of the first session
-        old = dict(np.load(out / "targets.npz"))
+    saved = [d / "targets.npz" for d in [out] + skip_dirs if (d / "targets.npz").exists()]
+    if saved:                                    # resumed / continued: keep the timbre of the first session
+        old = dict(np.load(saved[0]))
+        for q in saved[1:]:
+            o2 = dict(np.load(q))
+            d2 = max([float(np.abs(o2[k] - old[k]).max()) for k in set(o2) & set(old)] or [0.0])
+            print(f"timbre vectors of {q.parent} vs {saved[0].parent}: max |diff| {d2:.2e}", flush=True)
+        np.savez(out / "targets.npz", **old)
         assert set(npz) <= set(old), f"targets missing in the resumed output: {sorted(set(npz) - set(old))}"
         timbre_diff = max(float(np.abs(old[k] - v).max()) for k, v in npz.items())
         print(f"resumed: reusing saved timbre vectors (max |diff| to recomputed: {timbre_diff:.2e})", flush=True)
         targets = {(k.split("/")[0], k.split("/")[1]): torch.from_numpy(old[k]) for k in npz}
     else:
         np.savez(out / "targets.npz", **npz)
+    elsewhere = {}                               # (checkpoint, mode, pair_id) converted in a --skip_from output
+    for d in skip_dirs:
+        for rp in sorted((d / "rows").glob("*.jsonl")):
+            for line in rp.read_text(encoding="utf-8").splitlines():
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:   # cut short (session killed while writing)
+                    print(f"  skipped a broken row line in {rp}", flush=True)
+                    continue
+                if (d / r["wav"]).exists():
+                    elsewhere[(r["checkpoint"], r["ref_mode"], r["pair_id"])] = d
+    if skip_dirs:
+        print(f"--skip_from: {len(elsewhere)} conversions present in {len(skip_dirs)} earlier output(s)", flush=True)
+
+    def du(d):
+        return sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+    start_bytes = du(out)
+    if args.max_gb:
+        print(f"output {start_bytes / 1e9:.2f} GB at start, budget {args.max_gb:.1f} GB", flush=True)
 
     # ---- convert
     vocoder = ex["vocoder"]
@@ -276,15 +317,20 @@ def main():
         done = {}
         if rows_path.exists():                   # keep rows whose wav is present and intact (last one wins)
             for line in rows_path.read_text(encoding="utf-8").splitlines():
-                r = json.loads(line)
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:   # cut short (session killed while writing)
+                    print(f"  skipped a broken row line in {rows_path}", flush=True)
+                    continue
                 if (out / r["wav"]).exists() and sha256_file(out / r["wav"]) == r["sha256"]:
                     done[(r["ref_mode"], r["pair_id"])] = r
             tmp = rows_path.with_suffix(".tmp")
             tmp.write_text("".join(json.dumps(r) + "\n" for r in done.values()), encoding="utf-8")
             os.replace(tmp, rows_path)
-        todo = [(m, p) for m in modes for p in pairs if (m, p["pair_id"]) not in done]
+        todo = [(m, p) for m in modes for p in pairs
+                if (m, p["pair_id"]) not in done and (tag, m, p["pair_id"]) not in elsewhere]
         if not todo:
-            print(f"[skip] {tag}: all {len(done)} conversions present", flush=True)
+            print(f"[skip] {tag}: all conversions present ({len(done)} here)", flush=True)
             continue
         sha = sha256_file(path)
         assert want_sha is None or sha == want_sha, f"{path}: sha256 {sha} != {want_sha}"
@@ -295,10 +341,14 @@ def main():
             if args.deadline_unix and time.time() > args.deadline_unix:
                 state = "paused"
                 break
+            per = n_bytes / n_done if n_done else 2e6          # bytes of the next file (2 MB before any)
+            if args.max_gb and start_bytes + n_bytes + 3 * per > args.max_gb * 1e9:
+                state = "full"
+                break
             f = feats[p["src_path"]]
             key = int(p[f"key_{mode}"])
             seed = pair_seed(p["pair_id"])
-            rel = Path("wavs") / tag / mode / p["split"] / f"{p['pair_id'].rsplit('/', 1)[1]}.wav"
+            rel = Path("wavs") / tag / mode / p["split"] / f"{p['pair_id'].rsplit('/', 1)[1]}.{args.format}"
             with torch.no_grad():
                 x = torch.from_numpy(f["vq"]).unsqueeze(0).to(args.device)
                 f0 = torch.from_numpy(f["f0"]).unsqueeze(0).to(args.device) * 2 ** (key / 12)
@@ -311,8 +361,8 @@ def main():
             peak = float(np.abs(wav).max())
             dst = out / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dst.with_name(dst.stem + ".tmp.wav")
-            sf.write(tmp, np.clip(wav, -1.0, 1.0), SR, subtype="PCM_16")
+            tmp = dst.with_name(dst.stem + ".tmp" + dst.suffix)
+            sf.write(tmp, np.clip(wav, -1.0, 1.0), SR, subtype="PCM_16", format=args.format.upper())
             os.replace(tmp, dst)
             row = dict(checkpoint=tag, ref_mode=mode, pair_id=p["pair_id"], split=p["split"],
                        src_input=p["src_eval"], src_audio=p["src_path"], wav=rel.as_posix(), sha256=sha256_file(dst), samples=int(len(wav)), sr=SR,
@@ -328,7 +378,7 @@ def main():
         del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        if state == "paused":
+        if state in ("paused", "full"):
             break
     session.update(end_unix=time.time(), done=n_done, state=state, bytes=n_bytes)
     m = read_json(meta_path)
@@ -336,6 +386,9 @@ def main():
     write_json_atomic(meta_path, m)
     write_json_atomic(out / "STATUS.json", dict(state=state, unix=time.time(), converted_this_session=n_done))
     print(f"{state}: {n_done} conversions in {time.time() - t_run:.0f} s, {n_bytes / 1e9:.2f} GB", flush=True)
+    if state == "full":
+        print("output budget reached: save this version, then run again with this output in --skip_from "
+              "(and RESUME_FROM unset)", flush=True)
 
 
 if __name__ == "__main__":

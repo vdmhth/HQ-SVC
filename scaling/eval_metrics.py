@@ -213,7 +213,11 @@ def main():
         d = Path(d)
         for rp in sorted((d / "rows").glob("*.jsonl")):
             for line in rp.read_text(encoding="utf-8").splitlines():
-                r = json.loads(line)
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:   # cut short (session killed while writing)
+                    print(f"  skipped a broken row line in {rp}", flush=True)
+                    continue
                 if r["ref_mode"] not in modes or r["split"] not in args.splits.split(","):
                     continue
                 if args.ckpts != "all" and r["checkpoint"] not in args.ckpts.split(","):
