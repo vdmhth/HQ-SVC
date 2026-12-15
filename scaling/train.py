@@ -18,10 +18,18 @@ Run directory ``<out>/<run>/``
   logs/sessions.jsonl   one line per session (start/end step, reason, environment)
   STATUS.json           running | paused | done | failed
 
+Fine-tuning runs (``kind: finetune`` in runs.json, added by ``scaling.add_finetune_runs``):
+  a fresh run starts from the released checkpoint (``run["init"]``, loaded with strict key
+  matching, its sha256 in run_info.json and the fingerprint) with fresh AdamW moments, the
+  run's own ``optim`` (lr, linear warm-up) and its own snapshot grid. Resume, deadline and
+  snapshots work exactly as for the from-scratch runs.
+
 Cooldown branch (robustness check, GUIDELINES 6.2):
   --cooldown_from_step S --cooldown_steps L  starts from snapshots/step_S.pt and decays the
   LR linearly to ~0 over L updates, writing to <out>/<run>/cooldown_S_L/ (snapshot read
-  from --trunk_dir, default <out>/<run>).
+  from --trunk_dir, default <out>/<run>). The branch keeps snapshots at L/2 and at its end
+  (snapshots/step_{S+L/2}.pt, step_{S+L}.pt; the end one with the optimizer), which
+  export_checkpoints exports as run ``<run>-cd<S>``.
 """
 import argparse
 import os
@@ -39,7 +47,7 @@ import yaml
 from scaling.common import (CONFIG_DIR, SPLITS_DIR, append_jsonl, env_info, git_info, link_pretrain,
                             read_json, read_tsv, sha256_bytes, sha256_file, stable_hash, write_json_atomic)
 from scaling.data import FeatureBank, WeightedPKStream, fixed_windows, load_run
-from scaling.model import build_model, build_vocoder, n_params
+from scaling.model import build_model, build_vocoder, load_release_strict, n_params
 
 MAX_MISSING_FRACTION = 0.001       # feature extraction failures tolerated (recorded)
 STOP = {"flag": False}
@@ -149,6 +157,12 @@ def main():
     spec = dict(run=run, config=cfg, splits_version=meta["version"], E_star=meta["E_star"],
                 splits_sha256={n: sha256_file(Path(args.splits_dir) / n) for n in ("clips.tsv", "singers.tsv")},
                 cooldown=dict(from_step=args.cooldown_from_step, steps=args.cooldown_steps) if cooldown else None)
+    init_path = None
+    if run.get("init"):                      # fine-tuning run: the start weights are part of the spec
+        init_path = Path(args.pretrain_dir) / run["init"]["checkpoint"]
+        assert init_path.is_file(), f"init checkpoint missing: {init_path}"
+        spec["init_sha256"] = sha256_file(init_path)
+        print(f"init: {init_path.name} sha256 {spec['init_sha256'][:16]}", flush=True)
     fingerprint = stable_hash(spec)
 
     run_dir = Path(args.out) / args.run
@@ -199,7 +213,8 @@ def main():
 
     model = build_model(cfg["model"], device)
     vocoder = build_vocoder(device)
-    ocfg = cfg["optim"]
+    ocfg = {**cfg["optim"], **run.get("optim", {})}      # a fine-tuning run sets its own lr / warm-up
+    warmup = int(ocfg.pop("warmup_steps", 0))
     opt = make_optimizer(model, ocfg)
     print(f"model: {n_params(model) / 1e6:.2f} M parameters", flush=True)
 
@@ -219,18 +234,26 @@ def main():
         src = trunk / "snapshots" / f"step_{args.cooldown_from_step:07d}.pt"
         ck = torch.load(src, map_location="cpu", weights_only=False)
         assert "optimizer" in ck, f"{src} is not a full snapshot"
+        trunk_fp = stable_hash({**spec, "cooldown": None})          # the trunk run's own spec
+        assert ck["run"] == args.run and ck["fingerprint"] == trunk_fp, \
+            f"{src} is not a snapshot of {args.run} with this spec (fingerprint {ck['fingerprint']} != {trunk_fp})"
         model.load_state_dict(ck["model"], strict=True)
         opt.load_state_dict(ck["optimizer"])
         set_rng_state(ck["rng"])
         step = ck["step"]
         print(f"cooldown branch from step {step}", flush=True)
+    elif init_path is not None:
+        load_release_strict(model, init_path)
+        print(f"fine-tuning from {init_path.name} (weights only, fresh optimizer)", flush=True)
     model.train()
 
     def lr_at(update):                       # update = 1-based index of the optimizer step
-        if not cooldown:
-            return ocfg["lr"]
-        k = update - args.cooldown_from_step - 1           # 0 .. L-1
-        return ocfg["lr"] * (1.0 - k / args.cooldown_steps)
+        if cooldown:
+            k = update - args.cooldown_from_step - 1       # 0 .. L-1
+            return ocfg["lr"] * (1.0 - k / args.cooldown_steps)
+        if update <= warmup:
+            return ocfg["lr"] * update / warmup
+        return ocfg["lr"]
 
     def payload(full):
         d = dict(model=model.state_dict(), step=step, fingerprint=fingerprint, run=args.run)
@@ -238,14 +261,33 @@ def main():
             d.update(optimizer=opt.state_dict(), rng=rng_state())
         return d
 
-    snap_full = set(run["full_snapshot_steps"])
-    snap_steps = set() if cooldown else set(run["snapshot_steps"])
+    if cooldown:
+        snap_full = {end_step}
+        snap_steps = {args.cooldown_from_step + args.cooldown_steps // 2, end_step}
+    else:
+        snap_full = set(run["full_snapshot_steps"])
+        snap_steps = set(run["snapshot_steps"])
     stop_at = end_step if args.max_steps is None else min(end_step, args.max_steps)
     lcfg = cfg["logging"]
     session = dict(event="start", unix=t_start, step=step, stop_at=stop_at, git=git_info(), env=env_info(),
                    argv=sys.argv, bank_clips=bank.n, bank_missing=bank.missing)
     append_jsonl(run_dir / "logs" / "sessions.jsonl", session)
     write_json_atomic(run_dir / "STATUS.json", dict(state="running", step=step, unix=time.time()))
+
+    def validate(at):
+        model.eval()
+        devs = [torch.cuda.current_device()] if device.type == "cuda" else []
+        with torch.no_grad(), torch.random.fork_rng(devices=devs):
+            torch.manual_seed(0)
+            v = forward_losses(model, vocoder, dev_batch, cfg["k_step_max"], with_spk=False)
+        model.train()
+        rec = dict(step=at, **{k: float(l) for k, l in zip(LOSS_NAMES, v) if k in ("ddsp", "diff", "f0")})
+        append_jsonl(run_dir / "logs" / "val.jsonl", rec)
+        return rec
+
+    if init_path is not None and step == 0 and dev_batch is not None:
+        # the start point itself: if the release did not load, these losses are those of random weights
+        print(f"[val] step 0 (release weights): {validate(0)}", flush=True)
 
     acc = torch.zeros(len(LOSS_NAMES), device=device)
     acc_n, t_log, last_latest, save_cost = 0, time.time(), time.time(), 60.0
@@ -283,15 +325,8 @@ def main():
             save_atomic(payload(step in snap_full), run_dir / "snapshots" / f"step_{step:07d}.pt")
             print(f"[snapshot] step {step}{' (full)' if step in snap_full else ''}", flush=True)
 
-        if dev_batch is not None and step % lcfg["val_every"] == 0:
-            model.eval()
-            devs = [torch.cuda.current_device()] if device.type == "cuda" else []
-            with torch.no_grad(), torch.random.fork_rng(devices=devs):
-                torch.manual_seed(0)
-                v = forward_losses(model, vocoder, dev_batch, cfg["k_step_max"], with_spk=False)
-            model.train()
-            append_jsonl(run_dir / "logs" / "val.jsonl",
-                         dict(step=step, **{k: float(l) for k, l in zip(LOSS_NAMES, v) if k in ("ddsp", "diff", "f0")}))
+        if dev_batch is not None and (step % lcfg["val_every"] == 0 or (init_path is not None and step in snap_steps)):
+            validate(step)
 
         if time.time() - last_latest > lcfg["latest_every_min"] * 60:
             ts = time.time()

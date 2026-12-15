@@ -16,7 +16,8 @@ Steps:
   paper          epoch-matched step + 250k of every run (default; 22 files, ~5.3 GB: N100 and N100-s2 have one)
   final          250k
   epoch_matched  epoch-matched step (N100: 250k)
-  grid           every 25k (25k ... 250k)
+  grid           the run's fixed grid: every 25k (25k ... 250k); fine-tuning runs every
+                 ``snapshot_every`` (5k ... 50k)
   all            every snapshot of the run (fixed grid + 1/4, 1/2, 3/4 of epoch-matched)
   rest           every snapshot except the paper ones (all - paper: the trajectory over steps)
   a,b,c          these steps
@@ -27,6 +28,11 @@ Output ``<out>/<run>/`` keeps the run directory's own layout:
   <run>_step0250000.pth                  bare state_dict (fp32, 289 tensors) -> model_path
   <run>_step0250000.json                 provenance: run spec, step, epochs, role, config, sha256
 ``<out>/SHA256SUMS`` and ``<out>/index.json`` list every exported checkpoint and raw snapshot.
+
+Cooldown branches (``runs/<RUN>/cooldown_<S>_<L>/``, see ``scaling.train``) are exported as run
+``<RUN>-cd<S>`` (e.g. ``N010-cd71038_step0085246.pth``). They hold two snapshots, at S + L/2 and
+S + L: ``paper``, ``final`` and ``epoch_matched`` mean the end one, ``all`` and ``grid`` both,
+``rest`` the middle one. ``--only`` takes the full name (``N010-cd71038``).
 A raw snapshot at a full_snapshot_step also holds the optimizer (~3x the size).
 """
 import argparse
@@ -44,11 +50,44 @@ from scaling.model import RELEASE_N_KEYS
 SNAP_BYTES = 240_100_000          # size of one exported file (59.98 M fp32 parameters), for the size check
 
 
+def branch_steps(info):
+    """The two snapshots of a cooldown branch: (middle, end)."""
+    cd = info["cooldown"]
+    return cd["from_step"] + cd["steps"] // 2, cd["from_step"] + cd["steps"]
+
+
+def run_label(info):
+    cd = info.get("cooldown")
+    return info["run"]["name"] + (f"-cd{cd['from_step']}" if cd else "")
+
+
+def info_roles(info, step):
+    if info.get("cooldown"):
+        mid, end = branch_steps(info)
+        return ["cooldown_end"] if step == end else ["cooldown_mid"] if step == mid else []
+    return snapshot_roles(info["run"], step)
+
+
+def info_steps(info, spec):
+    if not info.get("cooldown"):
+        return wanted_steps(info["run"], spec)
+    mid, end = branch_steps(info)
+    pick = {"paper": [end], "final": [end], "epoch_matched": [end], "all": [mid, end], "grid": [mid, end],
+            "rest": [mid]}
+    if spec in pick:
+        return pick[spec]
+    steps = sorted({int(x) for x in spec.split(",") if x.strip()})
+    bad = [x for x in steps if x not in (mid, end)]
+    if bad:
+        raise SystemExit(f"{run_label(info)}: no snapshot at {bad}; the branch has {mid}, {end}")
+    return steps
+
+
 def snapshot_roles(run, step):
     em = run["epoch_matched_step"]
-    roles = []
-    if step % 25_000 == 0:
-        roles.append("grid_25k")
+    roles, every = [], run.get("snapshot_every", 25_000)
+    if step % every == 0:
+        roles.append(f"grid_{every // 1000}k")
     for frac in (0.25, 0.5, 0.75):
         if step == round(em * frac) and step != em:
             roles.append(f"epoch_matched_x{frac}")
@@ -68,7 +107,7 @@ def wanted_steps(run, spec):
     if spec == "epoch_matched":
         return [run["epoch_matched_step"]]
     if spec == "grid":
-        return [s for s in have if s % 25_000 == 0]
+        return [s for s in have if s % run.get("snapshot_every", 25_000) == 0]
     if spec == "all":
         return list(have)
     if spec == "rest":
@@ -94,16 +133,21 @@ def copy_run_files(src, dst):
 
 def find_runs(roots, only):
     runs = {}
-    found = sorted({str(Path(p).resolve()) for root in roots
-                    for p in glob.glob(str(Path(root) / "**" / "runs" / "*" / "run_info.json"), recursive=True)})
+    found = sorted({str(Path(p).resolve()) for root in roots for pat in ("*", "*/cooldown_*")
+                    for p in glob.glob(str(Path(root) / "**" / "runs" / pat / "run_info.json"), recursive=True)})
     for p in found:
         d = Path(p).parent
-        name = read_json(p)["run"]["name"]
+        info = read_json(p)
+        name, base, cd = run_label(info), info["run"]["name"], info.get("cooldown")
         if only and name not in only:
             continue
         if name in runs:
             raise SystemExit(f"run {name} found twice: {runs[name]} and {d} (attach each run once)")
-        assert d.name == name, f"{d} holds run_info of {name}"
+        if cd:
+            assert d.parent.name == base and d.name == f"cooldown_{cd['from_step']:07d}_{cd['steps']}", \
+                f"{d} holds the cooldown run_info of {name}"
+        else:
+            assert d.name == base, f"{d} holds run_info of {name}"
         runs[name] = d
     return runs
 
@@ -157,10 +201,10 @@ def main():
     plan, raw, missing = [], [], []
     for name, d in sorted(runs.items()):
         info = read_json(d / "run_info.json")
-        for step in wanted_steps(info["run"], args.steps):
+        for step in info_steps(info, args.steps):
             src = d / "snapshots" / f"step_{step:07d}.pt"
             (plan if src.exists() else missing).append((name, d, info, step, src))
-        for step in ([] if args.raw_steps == "none" else wanted_steps(info["run"], args.raw_steps)):
+        for step in ([] if args.raw_steps == "none" else info_steps(info, args.raw_steps)):
             src = d / "snapshots" / f"step_{step:07d}.pt"
             (raw if src.exists() else missing).append((name, d, info, step, src))
     raw_gb = sum(r[4].stat().st_size for r in raw) / 1e9
@@ -182,12 +226,12 @@ def main():
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         index.append(dict(path=f"{name}/snapshots/{src.name}", kind="raw_snapshot", run=name, step=step,
-                          roles=snapshot_roles(info["run"], step), sha256=sha256_file(dst)))
+                          roles=info_roles(info, step), sha256=sha256_file(dst)))
         print(f"[raw] {name} step {step} -> {dst}", flush=True)
     for name, d, info, step, src in plan:
         run = info["run"]
         ck = torch.load(src, map_location="cpu", weights_only=False)     # our own snapshot file
-        assert ck["run"] == name and ck["step"] == step, (src, ck["run"], ck["step"])
+        assert ck["run"] == run["name"] and ck["step"] == step, (src, ck["run"], ck["step"])
         assert ck["fingerprint"] == info["fingerprint"], f"{src}: fingerprint differs from run_info.json"
         sd = ck["model"]
         assert len(sd) == RELEASE_N_KEYS, f"{src}: {len(sd)} tensors, expected {RELEASE_N_KEYS}"
@@ -215,8 +259,10 @@ def main():
                                 | ({"torch": s["env"].get("torch"), "gpu": s["env"].get("gpu")} if "env" in s else {}))
         meta = dict(
             file=dst.name, sha256=sha256_file(dst), bytes=dst.stat().st_size,
-            run=name, step=step, roles=snapshot_roles(run, step),
-            epochs=round(step / run["steps_per_epoch"], 2), E_star=info["E_star"],
+            run=name, step=step, roles=info_roles(info, step),
+            epochs=round(step / run["steps_per_epoch"], 2), E_star=run.get("E_star", info["E_star"]),
+            init=dict(run["init"], sha256=info.get("init_sha256"), optim=run.get("optim")) if run.get("init") else None,
+            cooldown=dict(info["cooldown"], trunk_run=run["name"], lr="linear to 0 over the branch") if info.get("cooldown") else None,
             data={k: run[k] for k in ("kind", "point", "seed", "n_singers", "n_singers_ms", "singers", "n_clips",
                                       "n_clips_ms", "hours", "hours_ms", "clips_file", "clips_sha256",
                                       "steps_per_epoch", "epoch_matched_step")},

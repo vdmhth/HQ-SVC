@@ -75,7 +75,18 @@ Each run saves snapshots every 25k updates and at the **epoch-matched** step
 `round(250000 * N_run / N_N100)`, plus 1/4, 1/2 and 3/4 of it. `N100` reaches E* epochs
 after 250k updates, and every run reaches the same E* epochs at its epoch-matched step.
 The snapshots at the epoch-matched step and at 250k keep the optimizer state, so they
-can start the optional LR-cooldown branch (`--cooldown_from_step`).
+can start the optional LR-cooldown branch (`--cooldown_from_step`; in `03_train`,
+`COOLDOWN = "em"` or `"final"`: the LR decays linearly to 0 over 20 % of that step count). A
+branch checks that it starts from the trunk's own snapshot (fingerprint), keeps snapshots at its
+middle and end, and is exported as run `<RUN>-cd<S>` (e.g. `N010-cd71038_step0085246.pth`).
+
+**Fine-tuning runs** (`python -m scaling.add_finetune_runs`, after `build_splits`; leaves the
+12 runs above unchanged): `R000`, `R100` (+ `-s2`, seed 4321) start from the released Mandarin
+checkpoint and train on the clip list of `N000` / `N100` for 50k updates. The release holds
+weights only, so AdamW starts from zero moments; the LR is the author's 1.5e-4 after a 1k-step
+linear warm-up. Snapshots at 500, 1k, 2.5k, every 5k, and the epoch-matched step (R100 is the
+reference) with its 1/4, 1/2, 3/4. The sha256 of the start checkpoint is part of the run
+fingerprint, and the dev losses of the start weights are logged as step 0 of `logs/val.jsonl`.
 
 ## Reproduce
 
@@ -90,6 +101,7 @@ All Kaggle notebooks are generated from the cell scripts in `kaggle/` with
 3. **Splits** (local, deterministic):
    ```bash
    python -m scaling.build_splits     # needs splits/freesvc_scaling_split.json
+   python -m scaling.add_finetune_runs  # optional: the R* fine-tuning runs
    ```
    `freesvc_scaling_split.json` is the split of the earlier study (fingerprint
    `e57e16b7b6402aaa`): its nested singer subsets and its GTSinger-EN base file list
