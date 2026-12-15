@@ -10,7 +10,7 @@ tensor by tensor with the snapshot.
 
     python -m scaling.export_checkpoints --runs_root /kaggle/input [ROOT ...] --out /kaggle/working \
         [--steps paper|final|epoch_matched|grid|all|rest|25000,50000] [--raw_steps none|...] [--only N010,N100] \
-        [--code_commit 20df7a5] [--assets_manifest .../assets/manifest.json]
+        [--code_commit 20df7a5 | "R*=65f7e4d,*=20df7a5"] [--assets_manifest .../assets/manifest.json]
 
 Steps:
   paper          epoch-matched step + 250k of every run (default; 22 files, ~5.3 GB: N100 and N100-s2 have one)
@@ -36,6 +36,7 @@ S + L: ``paper``, ``final`` and ``epoch_matched`` mean the end one, ``all`` and 
 A raw snapshot at a full_snapshot_step also holds the optimizer (~3x the size).
 """
 import argparse
+import fnmatch
 import glob
 import json
 import shutil
@@ -48,6 +49,17 @@ from scaling.common import read_json, setup_repo_imports, sha256_file, stub_unus
 from scaling.model import RELEASE_N_KEYS
 
 SNAP_BYTES = 240_100_000          # size of one exported file (59.98 M fp32 parameters), for the size check
+
+
+def commit_for(name, spec):
+    """--code_commit: one commit for every run, or "PATTERN=commit,..." (first match on the run name)."""
+    if not spec or "=" not in spec:
+        return spec
+    for item in spec.split(","):
+        pat, _, commit = item.strip().partition("=")
+        if fnmatch.fnmatchcase(name, pat):
+            return commit
+    raise SystemExit(f"--code_commit: no pattern matches run {name}")
 
 
 def branch_steps(info):
@@ -183,7 +195,8 @@ def main():
     ap.add_argument("--raw_steps", default="none",
                     help="also copy these raw snapshots to <out>/<run>/snapshots/ (same choices as --steps)")
     ap.add_argument("--only", default=None, help="comma-separated run names (default: every run found)")
-    ap.add_argument("--code_commit", default=None, help="commit of the training code (recorded as given)")
+    ap.add_argument("--code_commit", default=None,
+                    help='commit of the training code, recorded as given: one commit, or "PATTERN=commit,..." per run name')
     ap.add_argument("--assets_manifest", default=None, help="assets/manifest.json of the training sessions")
     ap.add_argument("--no_verify", action="store_true", help="skip the load_hq_svc check (needs the repo env)")
     ap.add_argument("--allow_missing", action="store_true", help="exit 0 even if requested snapshots are absent")
@@ -268,7 +281,7 @@ def main():
                                       "steps_per_epoch", "epoch_matched_step")},
             splits_version=info["splits_version"], splits_sha256=info["splits_sha256"],
             fingerprint=info["fingerprint"], config=info["config"],
-            training_code_commit=args.code_commit,
+            training_code_commit=commit_for(name, args.code_commit),
             assets=None if assets is None else {"code": assets.get("code"), "hf": {k: assets["hf"][k] for k in ("repo", "revision")}},
             training_sessions=sessions,
             verified_with_load_hq_svc=not args.no_verify,

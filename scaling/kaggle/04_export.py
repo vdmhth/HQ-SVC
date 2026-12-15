@@ -22,13 +22,18 @@ STEPS = "paper"              # inference checkpoints: paper (epoch-matched + 250
 RAW_STEPS = "none"           # raw snapshots to keep as well: none | paper | grid | ... (paper ones hold the optimizer, ~3x)
 ONLY = None                  # e.g. "N010,N100"; None = every run found
 SOURCES = []                 # optional: ["owner/notebook-slug/versions/N", ...]
-CODE_COMMIT = "20df7a5b3c14bf379120334f55e774f8cc89cd83"   # assets commit the training sessions used
+# training-code commit per run name, first matching pattern wins: the 12 from-scratch runs were
+# trained at 20df7a5; fine-tuning runs (R*) and cooldown branches (*-cd*) need 65f7e4d or later
+CODE_COMMIT = {"*-cd*": "65f7e4d523d93fc9e0e7c4468fd01a71a2d80927",
+               "R*": "65f7e4d523d93fc9e0e7c4468fd01a71a2d80927",
+               "*": "20df7a5b3c14bf379120334f55e774f8cc89cd83"}
 OUT = "/kaggle/working"
 
 # %%
 # <<nb_common>>
 
 # %%
+import shlex
 roots = ["/kaggle/input"]
 if SOURCES:
     import kagglehub
@@ -41,7 +46,8 @@ for p in sorted(glob.glob("/kaggle/input/**/runs/*/run_info.json", recursive=Tru
 
 # %%
 cmd = (f"python -m scaling.export_checkpoints --runs_root {' '.join(roots)} --out {OUT} "
-       f"--steps {STEPS} --raw_steps {RAW_STEPS} --code_commit {CODE_COMMIT}")
+       f"--steps {STEPS} --raw_steps {RAW_STEPS} --code_commit "
+       + shlex.quote(",".join(f"{k}={v}" for k, v in CODE_COMMIT.items()) if isinstance(CODE_COMMIT, dict) else CODE_COMMIT))
 if ONLY:
     cmd += f" --only {ONLY}"
 sh(cmd)
