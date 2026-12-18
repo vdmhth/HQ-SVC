@@ -259,6 +259,12 @@ transposed by the applied key.
   `stratum`: `all`, target gender (`tgt_F`, `tgt_M`) and, when several corpora are read,
   each corpus and corpus x target gender (step readings and trajectory within one corpus).
   Rows found in several `per_pair.tsv` are kept once (the first file wins).
+  Fine-tuned runs (R000, R100, + `-s2`) and cooldown branches (`<RUN>-cd<S>`) are read in
+  their own Holm families (reading `finetune@...`, `cooldown`, `cooldown@...`), so the
+  families of the 12 from-scratch runs keep their numbers: R100 - R000 (also as a slope),
+  each R run - the from-scratch run on the same clips, (R100 - R000) - (N100 - N000), seeds,
+  each vs the release; each cooldown end - its trunk snapshot, the N010 -> N100 gap before
+  and after the cooldown and its change, the seed difference after the cooldown.
 - `07_eval` scores every attached set in one run (PopBuTFy and NUS-48E, each with its own
   banks and calibration; `RESUME="auto"` reuses the caches of an earlier 07 output of the same
   set, whose `per_pair.tsv` also fills in checkpoints whose 06 output is not attached), then
@@ -267,7 +273,10 @@ transposed by the applied key.
 - `plot_stats` (CPU) draws `stats/figures/`: `scaling` (metric vs training singers and hours,
   epoch-matched and final, 95 % CI, release as a line), `trajectory` (metric vs training step
   of every run, epoch-matched snapshot ringed; needs the extra snapshots), `gender` (per run,
-  female vs male targets, per corpus when two are read). Locally on a downloaded result:
+  female vs male targets, per corpus when two are read), `finetune` (R runs against
+  fine-tuning step; release / N000 / R000 / N100 / R100 side by side), `cooldown` (trunk,
+  middle and end of every cooldown branch; the branch ends are also diamonds in `scaling`).
+  Locally on a downloaded result:
   `python -m scaling.plot_stats --stats eval/stats`.
 - Every snapshot (trajectory over training steps): export the other 142 snapshots with
   `04_export` `STEPS="rest"` (all but the paper ones; about 34 GB, so two exports under the

@@ -20,6 +20,19 @@ every checkpoint of every run (metric against training step).
   steps     final - epoch_matched of each run (same data, more steps)
   release   the released checkpoint, as a reference point; each run - release
 
+Two further branches, read when their checkpoints are present (own Holm families, so the
+families above do not change):
+
+  finetune  R000 R100 (+ -s2): fine-tuned from the release on the clips of N000 / N100.
+            R100 - R000 (more singers, pretrained start; also as a slope per doubling), each
+            R run - the from-scratch run on the same clips, (R100 - R000) - (N100 - N000) (does
+            pretraining change the gain of the data), seeds, final - epoch_matched, each - release
+  cooldown  branches ``<RUN>-cd<S>`` (LR decayed linearly to 0 from snapshot S, exported as
+            ``<RUN>-cd<S>_stepXXXXXXX``): end - trunk snapshot S of each branch; at the reading
+            the branch starts from (S = epoch_matched or final step of its run), the N010 -> N100
+            gap before and after the cooldown (slope per doubling over the two runs, and the
+            change of the gap), the seed difference after the cooldown
+
 Strata (column ``stratum``): ``all``, the target singer's gender (``tgt_F``, ``tgt_M``: the
 training data are mostly male, the PopBuTFy targets mostly female) and, when several corpora
 are read together (PopBuTFy + NUS-48E), each corpus and corpus x target gender. The extra
@@ -32,6 +45,7 @@ corpus is read, else ``<corpus>`` and ``<corpus>:tgt_F|M``; every stratum is rea
         [--ref_modes ref20,ref1] [--subset pair_ids.txt] [--strata all|gender|full]
 """
 import argparse
+import re
 from pathlib import Path
 
 import numpy as np
@@ -49,6 +63,11 @@ NESTED = ["N000", "N010", "N025", "N050", "N075", "N100"]
 FRACTION = ["F010", "F025", "F050", "F075", "N100"]
 SAME_HOURS = [("N010", "F010"), ("N025", "F025"), ("N050", "F050"), ("N075", "F075")]
 SEEDS = [("N010", "N010-s2"), ("N100", "N100-s2")]
+FT_SEEDS = [("R000", "R000-s2"), ("R100", "R100-s2")]
+FT_PAIRS = [("R000", "R100"), ("R000-s2", "R100-s2")]          # few -> many singers, pretrained start
+CD_PAIRS = [("N010", "N100"), ("N010-s2", "N100-s2")]          # the two ends of the nested curve
+CD_RE = re.compile(r"^(?P<base>.+)-cd(?P<S>\d+)_step(?P<step>\d+)$")
+tag = lambda r, s: f"{r}_step{s:07d}"
 
 
 def wide(d, metric, pts):
@@ -76,6 +95,18 @@ def paired(d, metric, a, b):
     return dict(delta=float((w[b] - w[a]).mean()), lo=lo, hi=hi, p=ec.signflip_p(cl), n=len(w), n_targets=len(cl))
 
 
+def contrast(d, metric, weights):
+    """Per pair: sum of weight x metric over the checkpoints (e.g. a difference of differences)."""
+    cols = list(weights)
+    w = wide(d, metric, cols).dropna()
+    g = w.index.get_level_values("group")
+    v = w.to_numpy() @ np.array([weights[c] for c in cols], dtype=float)
+    cl = ec.clusters(v, g)
+    lo, hi = ec.boot_ci(cl)
+    return dict(delta=float(v.mean()) if len(v) else float("nan"), lo=lo, hi=hi, p=ec.signflip_p(cl),
+                n=len(w), n_targets=len(cl))
+
+
 def slope(d, metric, pts, x):
     """Per pair: least-squares slope of the metric on log2(x) over the points; then mean over pairs."""
     w = wide(d, metric, pts).dropna()
@@ -91,32 +122,115 @@ def slope(d, metric, pts, x):
 def analyse(d, k, reads, present, runs, tagd, points, slopes, tests):
     """Points, slopes and paired tests of one metric at every reading."""
     for reading, ck in reads.items():
-        fam = [r for r in NESTED if ck[r] in present]
+        fam = [r for r in NESTED if ck.get(r) in present]
         pts = [ck[r] for r in fam]
-        others = [ck[r] for r in runs if r not in NESTED and ck[r] in present]
+        others = [ck[r] for r in runs if r not in NESTED and ck.get(r) in present]
         for r in per_point(d, k, pts + [c for c in ["release"] if c in present] + others):
             points.append(dict(tagd, reading=reading, **r))
         if len(fam) >= 3:
             sl = slope(d, k, pts, [runs[r]["n_singers"] for r in fam])
             slopes.append(dict(tagd, reading=reading, family="nested", x="training singers", runs=" ".join(fam), **sl))
-        fr = [r for r in FRACTION if ck[r] in present]
+        fr = [r for r in FRACTION if ck.get(r) in present]
         if len(fr) >= 3:
             sl = slope(d, k, [ck[r] for r in fr], [runs[r]["hours"] for r in fr])
             slopes.append(dict(tagd, reading=reading, family="fraction", x="training hours", runs=" ".join(fr), **sl))
         block = [dict(test="vs N000", a=fam[0], b=r, **paired(d, k, ck[fam[0]], ck[r])) for r in fam[1:]]
         block += [dict(test="singers (same hours)", a=a, b=b, **paired(d, k, ck[a], ck[b]))
-                  for a, b in SAME_HOURS if ck[a] in present and ck[b] in present]
+                  for a, b in SAME_HOURS if ck.get(a) in present and ck.get(b) in present]
         block += [dict(test="seed", a=a, b=b, **paired(d, k, ck[a], ck[b]))
-                  for a, b in SEEDS if ck[a] in present and ck[b] in present]
+                  for a, b in SEEDS if ck.get(a) in present and ck.get(b) in present]
         add_holm(block, tests, dict(tagd, reading=reading))
         if "release" in present:                 # each run against the released checkpoint (own Holm family)
             add_holm([dict(test="vs release", a="release", b=r, **paired(d, k, "release", ck[r]))
-                      for r in runs if ck[r] in present], tests, dict(tagd, reading=reading))
+                      for r in runs if not runs[r].get("init") and ck.get(r) in present], tests,
+                     dict(tagd, reading=reading))
     if "epoch_matched" in reads and "final" in reads:
         em, fi = reads["epoch_matched"], reads["final"]
         add_holm([dict(test="steps (final - epoch_matched)", a=r, b=r, **paired(d, k, em[r], fi[r]))
-                  for r in runs if em[r] != fi[r] and em[r] in present and fi[r] in present],
-                 tests, dict(tagd, reading="both"))
+                  for r in runs if not runs[r].get("init") and em[r] != fi[r] and em[r] in present
+                  and fi[r] in present], tests, dict(tagd, reading="both"))
+
+
+def analyse_finetune(d, k, reads, present, runs, tagd, slopes, tests):
+    """Runs fine-tuned from the release (R*): one Holm family per reading."""
+    for reading in ("epoch_matched", "final"):
+        ck = reads[reading]
+        has = lambda *rs: all(ck.get(r) in present for r in rs)
+        block = []
+        for a, b in FT_PAIRS:
+            if has(a, b):
+                block.append(dict(test="finetune: more singers", a=a, b=b, **paired(d, k, ck[a], ck[b])))
+                sl = slope(d, k, [ck[a], ck[b]], [runs[a]["n_singers"], runs[b]["n_singers"]])
+                slopes.append(dict(tagd, reading=reading, family="finetune", x="training singers",
+                                   runs=f"{a} {b}", **sl))
+        for r in runs:
+            base = runs[r].get("base_run")
+            if runs[r].get("init") and base and has(r, base):
+                block.append(dict(test="finetune - scratch (same clips)", a=base, b=r, **paired(d, k, ck[base], ck[r])))
+        if has("R000", "R100", "N000", "N100"):
+            block.append(dict(test="gain of the data: finetune - scratch", a="N000 N100", b="R000 R100",
+                              **contrast(d, k, {ck["R100"]: 1, ck["R000"]: -1, ck["N100"]: -1, ck["N000"]: 1})))
+        block += [dict(test="seed", a=a, b=b, **paired(d, k, ck[a], ck[b])) for a, b in FT_SEEDS if has(a, b)]
+        if "release" in present:
+            block += [dict(test="vs release", a="release", b=r, **paired(d, k, "release", ck[r]))
+                      for r in runs if runs[r].get("init") and has(r)]
+        if block:
+            add_holm(block, tests, dict(tagd, reading=f"finetune@{reading}"))
+    em, fi = reads["epoch_matched"], reads["final"]
+    block = [dict(test="finetune: steps (final - epoch_matched)", a=r, b=r, **paired(d, k, em[r], fi[r]))
+             for r in runs if runs[r].get("init") and em[r] != fi[r] and em[r] in present and fi[r] in present]
+    if block:
+        add_holm(block, tests, dict(tagd, reading="finetune@both"))
+
+
+def cooldown_branches(checkpoints, runs):
+    """Cooldown branches found among the checkpoints: name -> base run, start step, steps, trunk, end."""
+    found = {}
+    for c in checkpoints:
+        m = CD_RE.match(str(c))
+        if m and m["base"] in runs:
+            b = found.setdefault(f"{m['base']}-cd{int(m['S'])}", dict(base=m["base"], S=int(m["S"]), steps=set()))
+            b["steps"].add(int(m["step"]))
+    out = {}
+    for name, b in sorted(found.items()):
+        r = runs[b["base"]]
+        out[name] = dict(name=name, base=b["base"], S=b["S"], steps=sorted(b["steps"]), trunk=tag(b["base"], b["S"]),
+                         end=tag(name, max(b["steps"])),
+                         at=[x for x, s in (("epoch_matched", r["epoch_matched_step"]), ("final", r["steps"]))
+                             if s == b["S"]])
+    return out
+
+
+def analyse_cooldown(d, k, reads, branches, present, runs, tagd, points, slopes, tests):
+    """Cooldown branches: each branch end vs its trunk; the N010 -> N100 gap before / after."""
+    cks = [tag(n, s) for n, b in branches.items() for s in b["steps"] if tag(n, s) in present]
+    if not cks:
+        return
+    for r in per_point(d, k, cks):
+        points.append(dict(tagd, reading="cooldown", **r))
+    block = [dict(test="cooldown (end - trunk)", a=b["base"], b=n, **paired(d, k, b["trunk"], b["end"]))
+             for n, b in branches.items() if b["trunk"] in present and b["end"] in present]
+    if block:
+        add_holm(block, tests, dict(tagd, reading="cooldown"))
+    for reading in ("epoch_matched", "final"):
+        before = reads[reading]
+        after = {b["base"]: b["end"] for b in branches.values() if reading in b["at"] and b["end"] in present}
+        block = []
+        for a, b in CD_PAIRS:
+            if not (a in after and b in after and before.get(a) in present and before.get(b) in present):
+                continue
+            x = [runs[a]["n_singers"], runs[b]["n_singers"]]
+            for when, ck in (("before", before), ("after", after)):
+                sl = slope(d, k, [ck[a], ck[b]], x)
+                slopes.append(dict(tagd, reading=f"cooldown@{reading}", family=f"cooldown {when}",
+                                   x="training singers", runs=f"{a} {b}", **sl))
+            block.append(dict(test="cooldown: change of the gap", a=f"{a} {b}", b=f"{a} {b} cooled",
+                              **contrast(d, k, {after[b]: 1, after[a]: -1, before[b]: -1, before[a]: 1})))
+        name = lambda r: after[r].rsplit("_step", 1)[0]
+        block += [dict(test="seed after cooldown", a=name(a), b=name(b), **paired(d, k, after[a], after[b]))
+                  for a, b in SEEDS if a in after and b in after]
+        if block:
+            add_holm(block, tests, dict(tagd, reading=f"cooldown@{reading}"))
 
 
 def add_holm(block, tests, tagd):
@@ -127,7 +241,7 @@ def add_holm(block, tests, tagd):
 def console_curve(points, slopes, tagd, reads, present, lab, f):
     for reading in ("epoch_matched", "final"):
         ck = reads[reading]
-        fam = [r for r in NESTED if ck[r] in present]
+        fam = [r for r in NESTED if ck.get(r) in present]
         if not fam:
             continue
         pp = {p_["checkpoint"]: p_ for p_ in points if p_["reading"] == reading
@@ -139,7 +253,7 @@ def console_curve(points, slopes, tagd, reads, present, lab, f):
               + (f"   slope {f(sl['slope'])} [{f(sl['lo'])}, {f(sl['hi'])}]" if sl else ""))
 
 
-def console_strata(points, encoder, runs):
+def console_strata(points, encoder, names):
     """SECS / leak / idg at epoch_matched per stratum (ref20 if present)."""
     import pandas as pd
     P = pd.DataFrame(points)
@@ -153,12 +267,34 @@ def console_strata(points, encoder, runs):
         if Q.empty:
             continue
         run_of = lambda c: "release" if c == "release" else c.rsplit("_step", 1)[0]
-        order = ["release"] + [r for r in runs if (Q.checkpoint.map(run_of) == r).any()]
+        order = ["release"] + [r for r in names if (Q.checkpoint.map(run_of) == r).any()]
         print(f"  {k:<8}{'stratum':<20}{'targets':>8}" + "".join(f"{r:>9}" for r in order))
         for st, g in Q.groupby("stratum", sort=False):
             m = {run_of(c): v for c, v in zip(g.checkpoint, g["mean"])}
             print(f"  {'':<8}{st:<20}{int(g.n_targets.max()):>8}"
                   + "".join(f"{100 * m[r]:>9.1f}" if r in m else f"{'':>9}" for r in order))
+
+
+def console_branches(tests, slopes, encoder):
+    """Fine-tune and cooldown tests and slopes on SECS (first stratum, ref20 if present)."""
+    import pandas as pd
+    T, S = pd.DataFrame(tests), pd.DataFrame(slopes)
+    if T.empty:
+        return
+    T = T[T.reading.str.startswith(("finetune", "cooldown"))]
+    if T.empty:
+        return
+    st = T.stratum.iloc[0]
+    mode = "ref20" if (T.ref_mode == "ref20").any() else T.ref_mode.iloc[0]
+    sel = lambda X: X[(X.stratum == st) & (X.ref_mode == mode) & (X.encoder == encoder) & (X.metric == "secs")]
+    print(f"\nfine-tune / cooldown, {mode} {ec.ENC_NAME.get(encoder, encoder)} SECS (%), stratum {st}:")
+    for r in sel(T).itertuples():
+        print(f"  {r.reading:<24}{r.test:<38}{r.a:>16} -> {r.b:<20}{100 * r.delta:+6.1f} "
+              f"[{100 * r.lo:+.1f}, {100 * r.hi:+.1f}]  p_holm {r.p_holm:.3f}")
+    S = sel(S[S.family.str.startswith(("finetune", "cooldown"))]) if len(S) else S
+    for r in S.itertuples():
+        print(f"  {r.reading:<24}slope {r.family:<32}{r.runs:>16}   {100 * r.slope:+6.1f} "
+              f"[{100 * r.lo:+.1f}, {100 * r.hi:+.1f}] per doubling")
 
 
 def main():
@@ -195,15 +331,22 @@ def main():
     print("strata:", ", ".join(f"{n} ({(df if m is None else df[m]).group.nunique()} targets)" for n, m in strata))
     encoders = [c[len("secs_raw_"):] for c in df.columns if c.startswith("secs_raw_")]
     runs = read_json(args.runs_json)["runs"]
-    tag = lambda r, s: f"{r}_step{s:07d}"
+    scratch = {r: v for r, v in runs.items() if not v.get("init")}     # the extra readings: from-scratch runs
     READ = {"epoch_matched": {r: tag(r, v["epoch_matched_step"]) for r, v in runs.items()},
             "final": {r: tag(r, v["steps"]) for r, v in runs.items()}}
-    final = {v["steps"] for v in runs.values()}
-    common = sorted(set.intersection(*(set(v["snapshot_steps"]) for v in runs.values())) - final)
-    extra = {f"step{s // 1000:03d}k": {r: tag(r, s) for r in runs} for s in common if s % 1000 == 0}
+    final = {v["steps"] for v in scratch.values()}
+    common = sorted(set.intersection(*(set(v["snapshot_steps"]) for v in scratch.values())) - final)
+    extra = {f"step{s // 1000:03d}k": {r: tag(r, s) for r in scratch} for s in common if s % 1000 == 0}
     for frac in (0.25, 0.5, 0.75):
-        extra[f"em_x{frac}"] = {r: tag(r, round(v["epoch_matched_step"] * frac)) for r, v in runs.items()}
+        extra[f"em_x{frac}"] = {r: tag(r, round(v["epoch_matched_step"] * frac)) for r, v in scratch.items()}
     all_present = set(df.checkpoint)
+    branches = cooldown_branches(all_present, runs)
+    if branches:
+        print("cooldown branches:", ", ".join(f"{n} (from {b['S']}, steps {b['steps']}, reading {'/'.join(b['at'])})"
+                                              for n, b in branches.items()))
+    if any(v.get("init") for r, v in runs.items() if tag(r, v["steps"]) in all_present):
+        print("fine-tuned runs:", ", ".join(r for r, v in runs.items() if v.get("init")
+                                             and {tag(r, s) for s in v["snapshot_steps"]} & all_present))
     READ.update({k: v for k, v in extra.items() if set(v.values()) & all_present})
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -212,6 +355,10 @@ def main():
     blocks = [(e, {m: f"{m}_{e}" for m, _, _ in SPK}, SPK) for e in encoders] + [("F0", {m: m for m, _, _ in F0M}, F0M)]
     points, slopes, tests, trajectory = [], [], [], []
     run_of = {tag(r, st): (r, st) for r, v in runs.items() for st in v["snapshot_steps"]}
+    info = dict(runs)                    # cooldown branches in the trajectory: the base run's x values
+    for n, b in branches.items():
+        info[n] = runs[b["base"]]
+        run_of.update({tag(n, st): (n, st) for st in b["steps"]})
     for stratum, mask in strata:
         ds = df if mask is None else df[mask]
         one_corpus = ds.corpus.nunique() == 1           # steps / trajectory only within one corpus
@@ -228,13 +375,15 @@ def main():
                         continue
                     tagd = dict(stratum=stratum, ref_mode=mode, encoder=enc, metric=k)
                     analyse(d, k, reads, present, runs, tagd, points, slopes, tests)
+                    analyse_finetune(d, k, reads, present, runs, tagd, slopes, tests)
+                    analyse_cooldown(d, k, reads, branches, present, runs, tagd, points, slopes, tests)
                     if one_corpus:                   # every checkpoint of every run, against its step
                         cks = sorted((c for c in present if c in run_of), key=lambda c: run_of[c])
                         for r_ in per_point(d, k, cks):
                             rn, st = run_of[r_["checkpoint"]]
                             trajectory.append(dict(tagd, run=rn, step=st,
-                                                   x_epoch_matched=round(st / runs[rn]["epoch_matched_step"], 4),
-                                                   n_singers=runs[rn]["n_singers"], hours=runs[rn]["hours"], **r_))
+                                                   x_epoch_matched=round(st / info[rn]["epoch_matched_step"], 4),
+                                                   n_singers=info[rn]["n_singers"], hours=info[rn]["hours"], **r_))
                     if stratum == "all":
                         console_curve(points, slopes, tagd, reads, present, lab, FMT[kind])
     pd.DataFrame(points).to_csv(out / "points.csv", index=False)
@@ -242,19 +391,27 @@ def main():
     pd.DataFrame(tests).to_csv(out / "paired.csv", index=False)
     tr = pd.DataFrame(trajectory)
     tr.to_csv(out / "trajectory.csv", index=False)
-    console_strata(points, encoders[0] if encoders else "F0", runs)
+    console_strata(points, encoders[0] if encoders else "F0", list(runs) + list(branches))
     tr = tr[tr.stratum == tr.stratum.iloc[0]] if len(tr) else tr     # all, or the first corpus
-    if len(tr) and tr.groupby("run").step.nunique().max() > 2:      # console: metric x step, per run
-        for (mode, enc, k), t in tr[tr.metric.isin(["secs", "leak_gm", "f0_rmse_cents"])].groupby(
+    kinds = [("from scratch", lambda r: r in scratch), ("fine-tuned from the release", lambda r: r in runs and r not in scratch),
+             ("cooldown branches", lambda r: r in branches)]
+    for kind, is_kind in kinds:                                     # console: metric x step, per run
+        tk = tr[tr.run.map(is_kind)] if len(tr) else tr
+        if not len(tk) or tk.groupby("run").step.nunique().max() <= 2 and kind == "from scratch":
+            continue
+        for (mode, enc, k), t in tk[tk.metric.isin(["secs", "leak_gm", "f0_rmse_cents"])].groupby(
                 ["ref_mode", "encoder", "metric"], sort=False):
             if enc not in ("F0", encoders[0]):
                 continue
             f = FMT[dict((m, kd) for m, _, kd in SPK + F0M)[k]]
             steps = sorted(t.step.unique())
-            print(f"\n{mode} {ec.ENC_NAME.get(enc, enc)} {k} by step (k):" + "".join(f"{s // 1000:>6}" for s in steps))
+            unit = 100 if kind != "from scratch" else 1000
+            print(f"\n{mode} {ec.ENC_NAME.get(enc, enc)} {k} by step ({kind}, x{unit}):"
+                  + "".join(f"{s // unit:>6}" for s in steps))
             for rn, g in t.groupby("run"):
                 m = dict(zip(g.step, g["mean"]))
-                print(f"  {rn:<8}" + " " * 22 + "".join(f"{f(m[s]):>6}" if s in m else "      " for s in steps))
+                print(f"  {rn:<16}" + " " * 14 + "".join(f"{f(m[s]):>6}" if s in m else "      " for s in steps))
+    console_branches(tests, slopes, encoders[0] if encoders else "F0")
     sl = pd.DataFrame(slopes)
     sl = sl[sl.stratum == (tr.stratum.iloc[0] if len(tr) else "all")] if len(sl) else sl
     if len(sl) and sl.reading.nunique() > 2:                           # console: nested slope by reading
