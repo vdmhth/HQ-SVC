@@ -25,8 +25,20 @@
 # Not needed: the 06 output of the first export (its scores are in the earlier `eval/`), the
 # checkpoint datasets (04_export), NUS-48E audio (its segments are in `eval_pairs_nus48e/`).
 # Attaching the first export anyway is harmless: its checkpoints are scored again and this run's
-# rows win over the earlier `per_pair.tsv`. The same 06 output attached twice (original and copy)
-# is harmless; a conversion found twice with different audio stops the run.
+# rows win over the earlier `per_pair.tsv`. Copies of one 06 output (original and copy, or `infer/`
+# next to an unzipped `infer_meta/infer/`) are read once; a conversion found twice with different
+# audio stops the run.
+#
+# ## Input check
+#
+# The setup cell lists every attached 06 output (set, checkpoints per run) and, per set, the
+# checkpoints converted here and scored earlier, run by run. It stops before scoring when an output
+# named NUS holds PopBuTFy conversions, when an attached set has no 06 output, or when a checkpoint
+# is missing: PopBuTFy needs every snapshot of `runs.json` and the release; NUS-48E the
+# epoch-matched and final checkpoints of the runs from scratch, every snapshot of the fine-tuned
+# runs and the release. `CHECK_ONLY = True` prints the check and stops; `IGNORE_PROBLEMS = True`
+# scores anyway. Copies of one earlier output (`eval/`, `eval_full/eval/`, `eval_results/eval/`)
+# are read once.
 #
 # ## Output
 #
@@ -46,6 +58,8 @@
 # Stats: 53960 + 17480 (earlier, 23 checkpoints x 380 pairs x 2 modes) + 9108 rows.
 
 # %%
+CHECK_ONLY = False           # True: print the input check (setup cell) and stop before scoring
+IGNORE_PROBLEMS = False      # True: score even when the input check reports problems
 CORPORA = "auto"             # auto: every set whose 05 output is attached | "popbutfy" | "nus48e" | "popbutfy,nus48e"
 REF_MODES = {"popbutfy": "ref20,ref1", "nus48e": "ref20"}
 SPLITS = "report"
@@ -77,16 +91,32 @@ import importlib; importlib.import_module("pyworld")
 assert Path("scaling/plot_stats.py").exists(), "assets made before plot_stats.py: rerun 00_assets"
 assert Path("scaling/splits/runs.json").exists(), "attach the splits dataset (runs.json)"
 
+import csv, hashlib
+from collections import Counter
+label = lambda c: c.rsplit("_step", 1)[0]       # checkpoint -> run or cooldown branch ("release" stays)
+by_run = lambda names: ", ".join(f"{r} {n}" for r, n in sorted(Counter(map(label, names)).items()))
+problems = []                                    # input check: scoring stops on any of these
+
 infer_dirs = sorted({str(Path(p).parent) for p in glob.glob(INFER, recursive=True)})
 assert infer_dirs, "attach the 06_infer output(s)"
 print("infer outputs:")
-conv = {}                                        # set -> checkpoints converted by the attached 06 outputs
+conv, first, kept = {}, {}, []                   # set -> checkpoints converted by the attached 06 outputs
 for d in infer_dirs:
     st = json.loads((Path(d) / "STATUS.json").read_text()) if (Path(d) / "STATUS.json").exists() else {}
     corpus = json.loads((Path(d) / "infer_meta.json").read_text()).get("corpus") or "popbutfy"
-    tags = {p.stem for p in (Path(d) / "rows").glob("*.jsonl")}
+    rows = sorted((Path(d) / "rows").glob("*.jsonl"))
+    tags = frozenset(p.stem for p in rows)
+    h = hashlib.sha256(b"".join(p.name.encode() + p.read_bytes() for p in rows)).hexdigest()
+    if h in first:                               # a copy of one output (e.g. infer/ and infer_meta/infer/): read once
+        print(f"  {d}\n    copy of {first[h]}: skipped")
+        continue
+    first[h] = d
+    kept.append(d)
     conv.setdefault(corpus, set()).update(tags)
-    print(f"  {d}: {corpus}, {len(tags)} checkpoints, state {st.get('state')}")
+    print(f"  {d}\n    {corpus}, {len(tags)} checkpoints, state {st.get('state')}: {by_run(tags)}")
+    if "nus" in Path(d).parent.name.lower() and corpus != "nus48e":
+        problems.append(f"{d}: named NUS but holds {corpus} conversions (06 ran with the PopBuTFy 05 output)")
+infer_dirs = kept
 
 found = {c: sorted(glob.glob(g, recursive=True)) for c, g in EVALS.items()}
 corpora = [c for c in EVALS if found[c]] if CORPORA == "auto" else CORPORA.split(",")
@@ -106,24 +136,56 @@ for p in glob.glob("/kaggle/input/**/calibration.json", recursive=True):
     if cal.get("corpus") in EVALS and (d / "per_pair.tsv").exists():
         earlier.setdefault(cal["corpus"], []).append(d)
 n_npz = lambda d: len(list((d / "emb").rglob("*.npz"))) if (d / "emb").is_dir() else 0
-for c, ds in earlier.items():
-    earlier[c] = sorted(ds, key=lambda d: -n_npz(d))
-print("sets:", corpora, "| earlier outputs:", {c: [str(d) for d in v] for c, v in earlier.items()})
+sha = lambda f: hashlib.sha256(f.read_bytes()).hexdigest()
+for c, ds in earlier.items():                    # copies of one output (eval_full/, eval_results/): read once
+    keep = {}
+    for d in sorted(ds, key=lambda d: -n_npz(d)):
+        keep.setdefault(sha(d / "per_pair.tsv"), d)
+    earlier[c] = list(keep.values())
+print("sets:", corpora, "| earlier outputs (copies dropped):", {c: [str(d) for d in v] for c, v in earlier.items()})
 
-import csv
+runs = json.loads(Path("scaling/splits/runs.json").read_text())["runs"]
 for c in corpora:                                # which checkpoints the stats will have, and from where
     old = set()
     for d in earlier.get(c, []):
         with open(d / "per_pair.tsv", encoding="utf-8") as f:
             old |= {r["checkpoint"] for r in csv.DictReader(f, delimiter="\t")}
     new = conv.get(c, set())
-    print(f"{c}: {len(new)} checkpoints converted here + {len(old - new)} scored earlier = {len(new | old)}")
-    if c == "popbutfy" and "release" not in new | old:
-        print("  WARNING: no 'release' checkpoint: attach the earlier 07 output (eval/) or the first 06 export")
+    print(f"\n{c}: {len(new)} checkpoints converted here + {len(old - new)} scored earlier = {len(new | old)}")
+    # expected: PopBuTFy every snapshot of runs.json; NUS-48E epoch-matched + final of the runs from
+    # scratch and every snapshot of the fine-tuned runs (cooldown branches: not in runs.json, listed only)
+    want = {r: {f"{r}_step{s:07d}" for s in (v["snapshot_steps"] if c == "popbutfy" or v.get("init")
+                                             else {v["epoch_matched_step"], v["steps"]})} for r, v in runs.items()}
+    want["release"] = {"release"}
+    here, before = Counter(map(label, new)), Counter(map(label, old - new))
+    print(f"    {'run':<20} {'here':>5} {'earlier':>8} {'expected':>9}")
+    for r in sorted(set(here) | set(before) | set(want)):
+        lack = len(want[r] - new - old) if r in want else 0
+        print(f"    {r:<20} {here[r]:>5} {before[r]:>8} {len(want.get(r, ())) or '-':>9}"
+              + (f"   <- {lack} missing" if lack else ""))
+    if not new:
+        problems.append(f"{c}: no 06 output of this set attached (nothing converted here)")
+    lacking = {r: sorted(w - new - old) for r, w in want.items() if w - new - old}
+    if lacking:
+        problems.append(f"{c}: checkpoints missing: " + "; ".join(
+            f"{r} {len(m)} of {len(want[r])} ({', '.join(x.rsplit('_step', 1)[-1].lstrip('0') or '0' for x in m[:4])}"
+            + (", ..." if len(m) > 4 else "") + ")" for r, m in lacking.items()))
+
+if problems:
+    print("\nINPUT CHECK - PROBLEMS:", *problems, sep="\n  ")
+    if not (IGNORE_PROBLEMS or CHECK_ONLY):
+        raise RuntimeError("input check failed: fix the inputs listed above, or set IGNORE_PROBLEMS = True")
+else:
+    print("\nINPUT CHECK: OK")
+if CHECK_ONLY:
+    raise RuntimeError("CHECK_ONLY = True: stopped before scoring")
 
 # %%
 OUTS = {}
 for c in corpora:
+    if not conv.get(c):                          # IGNORE_PROBLEMS: the earlier scores of this set only
+        print(f"\n===== {c}: nothing converted here, earlier scores only =====")
+        continue
     out = "/kaggle/working/eval" if c == "popbutfy" else f"/kaggle/working/eval_{c}"
     cmd = (f"python -m scaling.eval_metrics --eval_dir {Path(found[c][0]).parent} --corpus {c} "
            f"--infer_dir {' '.join(infer_dirs)} "

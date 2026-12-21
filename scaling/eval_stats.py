@@ -309,7 +309,8 @@ def main():
     args = ap.parse_args()
 
     import pandas as pd
-    df = pd.concat([pd.read_csv(p, sep="\t") for p in args.per_pair], ignore_index=True)
+    df = pd.concat([pd.read_csv(p, sep="\t") for p in args.per_pair if Path(p).stat().st_size],  # empty: no rows
+                   ignore_index=True)
     n0 = len(df)                                # the same conversion in several files: the first file wins
     df = df.drop_duplicates(["corpus", "checkpoint", "ref_mode", "pair_id"], keep="first")
     print(f"{n0} rows from {len(args.per_pair)} file(s), {n0 - len(df)} duplicates dropped, "
