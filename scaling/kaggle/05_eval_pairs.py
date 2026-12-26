@@ -1,6 +1,9 @@
 # %% [markdown]
 # # HQ-SVC scaling · 05 evaluation pairs (CPU, run once)
 #
+# The output of the 46-singer study stays valid for the 66-singer one (nothing here depends on the
+# training singers), so this need not run again.
+#
 # Builds the PopBuTFy evaluation set from the FreeSVC pair list (`pairs_infer.txt` in the
 # splits dataset): matches every clip of the old `inference_pack` back to PopBuTFy, picks
 # the 20 reference clips per target singer (`ref20`) and computes the Eq. 6 key of every

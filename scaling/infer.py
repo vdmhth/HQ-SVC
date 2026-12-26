@@ -190,6 +190,9 @@ def main():
                 refs_sha256=sha256_file(ev / f"refs_{args.corpus}.tsv"),
                 infer=INFER, sr=SR, numerics=cfg["numerics"], model=cfg["model"], input_audio=args.input_audio,
                 seed="int(sha256(SALT|infer|pair_id)[:8], 16)", salt=SALT)
+    # which study the checkpoints belong to: run names repeat between studies (None: unknown or release only)
+    exported = any(not is_rel for _, _, is_rel in ckpts.values())
+    meta["splits_version"] = read_json(Path(args.ckpt_dir) / "index.json").get("splits_version") if exported else None
     sessions = []
     if meta_path.exists():
         old = read_json(meta_path)

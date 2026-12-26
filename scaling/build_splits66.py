@@ -18,7 +18,12 @@ shared with the earlier study does not mean the same training data)
     150k + 100k, 250k updates in total) branch off one trunk. Monitored on the valid singers.
   * ``HT1-ft``     the same clips, fine-tuned from the released checkpoint (recipe of R100)
   * ``N000`` .. ``N100``, ``F010`` .. ``F075``, ``-s2``   scaling runs: GTSinger-EN + the list in
-    ``ht2_runs``. ``--trunk_steps`` is the constant-LR part; the cooldown comes on top of it.
+    ``ht2_runs``. The trunk is 200k updates at constant LR. It keeps the optimizer at the start
+    points of both cooldown schedules, so it can be trained before the HT1 LR test picks one.
+
+``cooldowns`` of a scaling run lists its branches per schedule: ``final`` (as many updates as every
+other run) and ``epoch_matched`` (as many epochs as N100), each with 1/5 or 2/5 of its updates in
+the cooldown. Both schedules end at the same step, 1.25 x the trunk step of that reading.
 
 Feature shards ``ms1`` .. ``ms4`` hold whole singers. ms1 + ms2 are the singers of ``lead_part1``
 and ms3 + ms4 those of ``lead_part2`` (same greedy balance as the separation notebook).
@@ -39,6 +44,8 @@ SEEDS = {1: 1234, 2: 4321}
 SNAPSHOT_EVERY = 25_000
 EPOCH_FRACTIONS = [0.25, 0.5, 0.75, 1.0]
 HT1_TRUNK, HT1_FULL = 200_000, [150_000, 200_000]
+TRUNK = 200_000                       # constant-LR updates of the scaling runs
+COOLDOWNS = {"200k+50k": (1.0, 0.25), "150k+100k": (0.75, 0.5)}   # start, length as a share of the reading's step
 DEV_CLIPS_PER_SINGER = 10
 CLIP_HEADER = ["clip_id", "group", "singer", "shard", "usable", "duration", "root", "relpath"]
 SINGER_HEADER = ["singer", "spk_id", "group", "name", "folder", "clips", "hours"]
@@ -63,13 +70,20 @@ def balance(by_singer, keys, n):
     return bins
 
 
+def cooldown_branches(em, start, length):
+    """Branches of one schedule for a run whose epoch-matched step is ``em``; N100 has one for both readings."""
+    out = {}
+    for reading, step in (("final", TRUNK), ("epoch_matched", em)):
+        s, end = round(start * step), round((start + length) * step)
+        out.setdefault(s, dict(from_step=s, steps=end - s, readings=[]))["readings"].append(reading)
+    return list(out.values())
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--splits_v1", required=True)
     ap.add_argument("--old_splits", default=None)
     ap.add_argument("--out", default=str(SPLITS_DIR))
-    ap.add_argument("--trunk_steps", type=int, default=200_000,
-                    help="constant-LR updates of the scaling runs (200000 or 150000)")
     ap.add_argument("--keep_silent", action="store_true", help="train on the clips of skip_clips.txt too")
     args = ap.parse_args()
     v1, out = Path(args.splits_v1), Path(args.out)
@@ -169,21 +183,23 @@ def main():
     e_star = None
     if args.old_splits:
         gt_ids = [c["clip_id"] for c in gt]
-        add("N000", "nested", 0, 1, gt_ids, "N000", args.trunk_steps, [args.trunk_steps])
+        add("N000", "nested", 0, 1, gt_ids, "N000", TRUNK, [TRUNK])
         for f in sorted((v1 / "ht2_runs").glob("*.txt")):
             m = re.fullmatch(r"([NF])(\d{3})(?:-s(\d))?", f.stem)
             ids = ["ms/" + x for x in f.read_text(encoding="utf-8").split()]
             assert m and len(set(ids)) == len(ids) and set(ids) <= set(ms), f
             # unlike the 46-singer study, N010-s2 draws other singers: every run has its own list
             add(f.stem, "nested" if m[1] == "N" else "clip_fraction", int(m[2]), int(m[3] or 1),
-                gt_ids + ids, f.stem, args.trunk_steps, [args.trunk_steps])
+                gt_ids + ids, f.stem, TRUNK, [TRUNK])
         n_ref = runs["N100"]["n_clips"]
-        e_star = round(args.trunk_steps * BATCH / n_ref, 3)
+        e_star = round(TRUNK * BATCH / n_ref, 3)
         for r in runs.values():
             if r["kind"] in ("nested", "clip_fraction"):       # same epochs as N100 at its end
-                em = round(args.trunk_steps * r["n_clips"] / n_ref)
-                r.update(epoch_matched_step=em, full_snapshot_steps=sorted({em, args.trunk_steps}),
-                         snapshot_steps=sorted(set(r["snapshot_steps"]) | {round(q * em) for q in EPOCH_FRACTIONS}))
+                em = round(TRUNK * r["n_clips"] / n_ref)
+                cooldowns = {name: cooldown_branches(em, *x) for name, x in COOLDOWNS.items()}
+                full = {b["from_step"] for bs in cooldowns.values() for b in bs}
+                r.update(epoch_matched_step=em, cooldowns=cooldowns, full_snapshot_steps=sorted(full),
+                         snapshot_steps=sorted(set(r["snapshot_steps"]) | full | {round(q * em) for q in EPOCH_FRACTIONS}))
         for seq in (["N000", "N010", "N025", "N050", "N075", "N100"], ["N000", "F010", "F025", "F050", "F075", "N100"]):
             for a, b in zip(seq, seq[1:]):
                 assert set(lists[a]) < set(lists[b]), f"{a} not inside {b}"
@@ -201,7 +217,7 @@ def main():
                   silent_not_trained_on=len(skip),
                   dropped_shorter_than_s=dict(threshold=MIN_DURATION, count=len(clips) - len(usable)))
     write_json_atomic(out / "runs.json", dict(
-        version=2, steps=args.trunk_steps, batch=BATCH, P=P_SINGERS, K=K_CLIPS, min_duration_s=MIN_DURATION,
+        version=2, steps=TRUNK, batch=BATCH, P=P_SINGERS, K=K_CLIPS, min_duration_s=MIN_DURATION,
         reference_run="N100", E_star=e_star, report=report, runs=runs,
         inputs=dict(clips_csv_sha256=hashlib.sha256((v1 / "clips.csv").read_bytes()).hexdigest(),
                     old_clips_tsv_sha256=(hashlib.sha256((Path(args.old_splits) / "clips.tsv").read_bytes()).hexdigest()

@@ -17,13 +17,23 @@ batch are unchanged; what differs:
 | Lists | `01_splits66` / `scaling.build_splits66`: reads `splits_v1` and, from the old splits, only the GTSinger-EN and PopBuTFy rows |
 | Runs | `HT1` (50 training singers, no GTSinger-EN), `HT1-ft` (same clips from the release), and the scaling runs `N*` / `F*` with new lists |
 | Features | `ms1`..`ms4` must be extracted again (about 9.5 GB each); the old `gt` and `pb` shards are reused |
-| LR | constant 1.5e-4, then linear to 0; 250k updates in total. `HT1` trains both 200k + 50k and 150k + 100k from one trunk |
+| LR | constant 1.5e-4, then linear to 0; 250k updates in total, either 200k + 50k or 150k + 100k. `HT1` trains both from one trunk and its valid singers pick the schedule; the scaling runs use the same one |
+| Readings | each scaling run is read at the end of its cooldown branches: `final` (250k updates) and `epoch_matched` (as many epochs as `N100`). `cooldowns` in `runs.json` lists the branches of both schedules |
 | Dev | `HT1` is monitored on 40 clips of the 4 valid singers (`dev_clips_file`), the scaling runs on PopBuTFy |
 
 Clips with `eval_ok = 0` are never used as dev clips. Near-silent clips
 (`skip_clips.txt`, optional) are extracted but not trained on.
 
-Order: `00_assets` (internet on), `01_splits66`, `02_preprocess` x 4, `03_train`. Run names are
+Order: `00_assets` (internet on), `01_splits66`, `02_preprocess` x 4, then
+
+1. `03_train` with `COOLDOWN = None`: the trunks (200k updates). They keep the optimizer at the
+   start points of both schedules, so they do not wait for `HT1`.
+2. once `HT1` has picked the schedule, `03_train` with `COOLDOWN = "200k+50k"` or `"150k+100k"`
+   and the trunk outputs attached.
+3. `04_export` (branch ends), `06_infer` once per test set, `07_eval`. The `05` outputs of the
+   46-singer study are reused.
+
+Run names are
 shared with the earlier study, so never attach the outputs of both to one notebook.
 `preprocess` stops when audio files are missing and lists clips whose length differs from
 `clips.tsv` by more than 0.05 s.

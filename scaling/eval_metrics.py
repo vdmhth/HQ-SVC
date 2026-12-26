@@ -212,6 +212,9 @@ def main():
     assert not missing, f"singers without a bank: {sorted(set(missing))}"
     K = ev_meta["bank"]["k"]
 
+    versions = {read_json(Path(d) / "infer_meta.json").get("splits_version")
+                for d in args.infer_dir if (Path(d) / "infer_meta.json").exists()}
+
     # ---- outputs of the inference
     by_src = {p["pair_id"]: p["src_path"] for p in pairs}
     rows, seen, other = {}, {}, 0
@@ -340,6 +343,7 @@ def main():
     write_tsv(out / "per_pair.tsv", [{k: r.get(k, "") for k in cols} for r in table], cols)
     write_json_atomic(out / "meta.json", dict(
         corpus=args.corpus, splits=args.splits, ref_modes=modes, encoders=encoders, checkpoints=ckpts,
+        splits_versions=sorted(versions - {None}),
         n_rows=len(table), missing_outputs=[list(g) for g in gaps], not_converted=[list(x) for x in not_converted], eval_pairs_meta=ev_meta,
         f0=dict(tracker="pyworld dio + stonemask", sr=ec.SR, hop_ms=ec.HOP_MS, f0_range=[65.0, 1100.0]),
         guard=dict(dur_ratio=GUARD_DUR_RATIO, silent_db=GUARD_SILENT_DB), env=env_info(), git=git_info()))

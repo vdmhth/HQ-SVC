@@ -42,6 +42,7 @@ def sha256(p):
 sh(f"git clone --depth 1 --branch {REF} {REPO_URL} {OUT}/HQ-SVC")
 commit = sh(f"git -C {OUT}/HQ-SVC rev-parse HEAD")
 shutil.rmtree(OUT / "HQ-SVC" / ".git")
+(OUT / "HQ-SVC" / "COMMIT").write_text(commit + "\n")      # recorded by every session (common.git_info)
 print("code commit", commit)
 
 # wheels

@@ -12,50 +12,41 @@
 #
 # | input | what for | needed |
 # |---|---|---|
-# | `hqsvc-scaling-assets` (00_assets, commit with `plot_stats.py`) | code, pyworld wheel, encoders (`torch_hub/`) | yes |
-# | splits dataset (private; `runs.json`) | runs, epoch-matched steps, snapshots | yes |
+# | `00_assets` output (branch `scaling-66`) | code, pyworld wheel, encoders (`torch_hub/`) | yes |
+# | `01_splits66` output (`runs.json`) | runs, planned cooldown branches | yes |
 # | 05_eval_pairs output (`eval_pairs/`) | PopBuTFy pairs, references, banks | for PopBuTFy |
 # | `infer_pair_scale` (FreeSVC `inference_pack/`) | PopBuTFy `ref1` clips and cut sources | for PopBuTFy |
 # | `popbutfy` | PopBuTFy banks and source originals | for PopBuTFy |
 # | 05_eval_pairs_nus output (`eval_pairs_nus48e/`) | NUS-48E pairs, references, banks, segments | for NUS-48E |
-# | 06_infer outputs (`infer/`) of the checkpoints not scored yet: rest A (72), rest B (70), NUS-48E (23) | the conversions | yes |
-# | **earlier output of this notebook** (`eval/`: the 22 checkpoints + release of the first export, `ref20` and `ref1`) | its `per_pair.tsv` gives the checkpoints already scored, so their 06 output (first export) is **not** attached; its caches (`emb/`, `f0/`, if present) make the bank calibration faster | yes, for the first 23 checkpoints |
-# | FreeSVC `calibration.json` | printed next to ours (`EXPECT_CALIBRATION`) | optional |
+# | every 06_infer output (`infer/`) of the 66-singer study, both sets | the conversions | yes |
+# | an earlier output of this notebook (`eval/`) | its scores fill in what is not attached as 06 output, its caches save time | optional |
 #
-# Not needed: the 06 output of the first export (its scores are in the earlier `eval/`), the
-# checkpoint datasets (04_export), NUS-48E audio (its segments are in `eval_pairs_nus48e/`).
-# Attaching the first export anyway is harmless: its checkpoints are scored again and this run's
-# rows win over the earlier `per_pair.tsv`. Copies of one 06 output (original and copy, or `infer/`
-# next to an unzipped `infer_meta/infer/`) are read once; a conversion found twice with different
-# audio stops the run.
+# The 05 outputs of the 46-singer study are used as they are. Not needed: checkpoints, NUS-48E audio.
+# Copies of one output are read once; a conversion found twice with different audio stops the run.
+#
+# ## What is read
+#
+# A run is represented by the **end of its cooldown branches**: `epoch_matched` (as many epochs as
+# N100) and `final` (as many updates as every run). This was fixed before any test score was seen.
 #
 # ## Input check
 #
-# The setup cell lists every attached 06 output (set, checkpoints per run) and, per set, the
-# checkpoints converted here and scored earlier, run by run. It stops before scoring when an output
-# named NUS holds PopBuTFy conversions, when an attached set has no 06 output, or when a checkpoint
-# is missing: PopBuTFy needs every snapshot of `runs.json` and the release; NUS-48E the
-# epoch-matched and final checkpoints of the runs from scratch, every snapshot of the fine-tuned
-# runs and the release. `CHECK_ONLY = True` prints the check and stops; `IGNORE_PROBLEMS = True`
-# scores anyway. Copies of one earlier output (`eval/`, `eval_full/eval/`, `eval_results/eval/`)
-# are read once.
+# Printed by the setup cell, which stops before scoring when
+# * a 06 output holds checkpoints of another study (run names are the same as in the 46-singer
+#   one; from an earlier `eval/` of that study only the `release` rows are read);
+# * a run has one of its two branch ends but not the other, branches of both schedules are mixed,
+#   the release is missing, or a run is scored on one set only.
+#
+# Runs without any checkpoint are listed as not trained yet, so the runs can be scored in blocks.
+# `CHECK_ONLY = True` prints the check and stops; `IGNORE_PROBLEMS = True` scores anyway.
 #
 # ## Output
 #
 # `/kaggle/working/eval/` (PopBuTFy) and `/kaggle/working/eval_nus48e/`: `per_pair.tsv`,
 # `calibration.json`, `meta.json`, caches. `/kaggle/working/stats/`: `points.csv`, `slopes.csv`,
-# `paired.csv`, `trajectory.csv` (column `stratum`: all, target gender, each set, set x gender)
-# and `figures/` (`scaling*`, `trajectory*`, `gender`; PNG + PDF). `eval_results.zip`: all of it
-# without the caches.
-#
-# ## Expected log
-#
-# Setup: `popbutfy: 142 checkpoints converted here + 23 scored earlier = 165` and
-# `nus48e: 23 checkpoints converted here + 0 scored earlier = 23`.
-# PopBuTFy: `380 pairs, 20 targets, 142 checkpoints, modes ['ref20', 'ref1']: 53960 outputs,
-# 0 missing; 142 (checkpoint, mode) not converted` (the extra snapshots have `ref20` only).
-# NUS-48E: `396 pairs, 12 targets, 23 checkpoints, modes ['ref20']: 9108 outputs, 0 missing`.
-# Stats: 53960 + 17480 (earlier, 23 checkpoints x 380 pairs x 2 modes) + 9108 rows.
+# `paired.csv`, `trajectory.csv`, `readings.json` and `figures/` (PNG + PDF). `eval_results.zip`:
+# all of it without the caches. With all 12 runs: 23 checkpoints, 17,480 PopBuTFy rows (380 pairs x
+# 2 reference modes) and 9,108 NUS-48E rows (396 pairs).
 
 # %%
 CHECK_ONLY = False           # True: print the input check (setup cell) and stop before scoring
@@ -100,10 +91,14 @@ problems = []                                    # input check: scoring stops on
 infer_dirs = sorted({str(Path(p).parent) for p in glob.glob(INFER, recursive=True)})
 assert infer_dirs, "attach the 06_infer output(s)"
 print("infer outputs:")
+study = json.loads(Path("scaling/splits/runs.json").read_text())
+runs = {r: v for r, v in study["runs"].items() if "cooldowns" in v}       # the scaling runs (HT1 is scored elsewhere)
+assert runs, "attach the output of 01_splits66 (66-singer study), not the splits of the 46-singer one"
 conv, first, kept = {}, {}, []                   # set -> checkpoints converted by the attached 06 outputs
 for d in infer_dirs:
     st = json.loads((Path(d) / "STATUS.json").read_text()) if (Path(d) / "STATUS.json").exists() else {}
-    corpus = json.loads((Path(d) / "infer_meta.json").read_text()).get("corpus") or "popbutfy"
+    infer_meta = json.loads((Path(d) / "infer_meta.json").read_text())
+    corpus = infer_meta.get("corpus") or "popbutfy"
     rows = sorted((Path(d) / "rows").glob("*.jsonl"))
     tags = frozenset(p.stem for p in rows)
     h = hashlib.sha256(b"".join(p.name.encode() + p.read_bytes() for p in rows)).hexdigest()
@@ -114,6 +109,8 @@ for d in infer_dirs:
     kept.append(d)
     conv.setdefault(corpus, set()).update(tags)
     print(f"  {d}\n    {corpus}, {len(tags)} checkpoints, state {st.get('state')}: {by_run(tags)}")
+    if tags - {"release"} and infer_meta.get("splits_version") != study["version"]:
+        problems.append(f"{d}: checkpoints of splits version {infer_meta.get('splits_version')}, not {study['version']}: detach it")
     if "nus" in Path(d).parent.name.lower() and corpus != "nus48e":
         problems.append(f"{d}: named NUS but holds {corpus} conversions (06 ran with the PopBuTFy 05 output)")
 infer_dirs = kept
@@ -144,32 +141,48 @@ for c, ds in earlier.items():                    # copies of one output (eval_fu
     earlier[c] = list(keep.values())
 print("sets:", corpora, "| earlier outputs (copies dropped):", {c: [str(d) for d in v] for c, v in earlier.items()})
 
-runs = json.loads(Path("scaling/splits/runs.json").read_text())["runs"]
-for c in corpora:                                # which checkpoints the stats will have, and from where
-    old = set()
-    for d in earlier.get(c, []):
+# per_pair.tsv of the earlier outputs; those of another study keep only the release rows
+prior, scored = {}, {}
+for c in corpora:
+    for i, d in enumerate(earlier.get(c, [])):
         with open(d / "per_pair.tsv", encoding="utf-8") as f:
-            old |= {r["checkpoint"] for r in csv.DictReader(f, delimiter="\t")}
-    new = conv.get(c, set())
-    print(f"\n{c}: {len(new)} checkpoints converted here + {len(old - new)} scored earlier = {len(new | old)}")
-    # expected: PopBuTFy every snapshot of runs.json; NUS-48E epoch-matched + final of the runs from
-    # scratch and every snapshot of the fine-tuned runs (cooldown branches: not in runs.json, listed only)
-    want = {r: {f"{r}_step{s:07d}" for s in (v["snapshot_steps"] if c == "popbutfy" or v.get("init")
-                                             else {v["epoch_matched_step"], v["steps"]})} for r, v in runs.items()}
-    want["release"] = {"release"}
-    here, before = Counter(map(label, new)), Counter(map(label, old - new))
-    print(f"    {'run':<20} {'here':>5} {'earlier':>8} {'expected':>9}")
-    for r in sorted(set(here) | set(before) | set(want)):
-        lack = len(want[r] - new - old) if r in want else 0
-        print(f"    {r:<20} {here[r]:>5} {before[r]:>8} {len(want.get(r, ())) or '-':>9}"
-              + (f"   <- {lack} missing" if lack else ""))
+            lines = f.read().splitlines()
+        at = lines[0].split("\t").index("checkpoint")
+        path = d / "per_pair.tsv"
+        if json.loads((d / "meta.json").read_text()).get("splits_versions") != [study["version"]]:
+            lines = lines[:1] + [l for l in lines[1:] if l.split("\t")[at] == "release"]
+            path = Path(f"/tmp/earlier_{c}_{i}.tsv")
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            print(f"[note] {d}: another study, only its {len(lines) - 1} release rows are read")
+        prior.setdefault(c, []).append(path)
+        scored.setdefault(c, set()).update(l.split("\t")[at] for l in lines[1:])
+
+ends = {r: {sch: {f"{r}-cd{b['from_step']}_step{b['from_step'] + b['steps']:07d}" for b in bs}
+            for sch, bs in v["cooldowns"].items()} for r, v in runs.items()}
+have = {c: conv.get(c, set()) | scored.get(c, set()) for c in corpora}
+every = set().union(*have.values())
+schedules = {sch for v in ends.values() for sch, w in v.items() if w & every}
+if len(schedules) != 1:
+    problems.append(f"expected the branches of one cooldown schedule, found {sorted(schedules) or 'none'}")
+for c in corpora:
+    new, old = conv.get(c, set()), scored.get(c, set()) - conv.get(c, set())
+    print(f"\n{c}: {len(new)} checkpoints converted here + {len(old)} scored earlier")
     if not new:
         problems.append(f"{c}: no 06 output of this set attached (nothing converted here)")
-    lacking = {r: sorted(w - new - old) for r, w in want.items() if w - new - old}
-    if lacking:
-        problems.append(f"{c}: checkpoints missing: " + "; ".join(
-            f"{r} {len(m)} of {len(want[r])} ({', '.join(x.rsplit('_step', 1)[-1].lstrip('0') or '0' for x in m[:4])}"
-            + (", ..." if len(m) > 4 else "") + ")" for r, m in lacking.items()))
+    if "release" not in have[c]:
+        problems.append(f"{c}: the release is missing")
+    for r in runs:
+        want = set().union(*(ends[r][sch] for sch in schedules))
+        got, lack = want & have[c], want - have[c]
+        extra = sum(label(x) == r for x in have[c])
+        print(f"    {r:<9} cooldown ends {len(got)}/{len(want)}" + (f", trunk snapshots {extra}" if extra else "")
+              + ("" if got else "   (not trained or not converted yet)"))
+        if got and lack:
+            problems.append(f"{c}: {r} lacks {sorted(lack)}")
+for r in runs:
+    on = [c for c in corpora if any(w & have[c] for w in ends[r].values())]
+    if on and len(on) < len(corpora):
+        problems.append(f"{r}: converted for {on} only")
 
 if problems:
     print("\nINPUT CHECK - PROBLEMS:", *problems, sep="\n  ")
@@ -205,7 +218,7 @@ for c in corpora:
 # statistics of all sets together: this run's per_pair first; per_pair.tsv of earlier outputs
 # after it, so that they only fill in checkpoints not scored here (eval_stats keeps the first row)
 per_pair = [f"{o}/per_pair.tsv" for o in OUTS.values()]
-per_pair += [str(d / "per_pair.tsv") for c in corpora for d in earlier.get(c, []) if (d / "per_pair.tsv").exists()]
+per_pair += [str(p) for c in corpora for p in prior.get(c, [])]
 modes = ",".join(dict.fromkeys(m for c in corpora for m in REF_MODES[c].split(",")))
 sh(f"python -m scaling.eval_stats --per_pair {' '.join(per_pair)} --ref_modes {modes} --out {STATS}")
 sh(f"python -m scaling.plot_stats --stats {STATS}")           # figures: {STATS}/figures/*.png|pdf

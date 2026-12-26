@@ -5,7 +5,12 @@ CI over target singers (pairs sharing a target are not independent), paired diff
 with a sign-flip test, Holm within each metric, least-squares slopes per doubling.
 
 Every comparison is read at both points of every run (GUIDELINES 6.5): ``epoch_matched``
-(E* epochs, main) and ``final`` (250k steps); a conclusion needs the same order at both.
+(E* epochs, main) and ``final`` (the last step); a conclusion needs the same order at both.
+Which checkpoint stands for a run at a reading (``--main``, written to ``readings.json``):
+``trunk``, its snapshot at that step (46-singer study; FreeSVC), or ``cooldown``, the end of the
+cooldown branch that ``runs.json`` plans for that reading (``cooldowns``, 66-singer study). A run
+without that branch is left out, never replaced by its trunk; trunk snapshots that were converted
+too are read apart as ``trunk@epoch_matched`` and ``trunk@final``.
 When more snapshots were converted (04_export ``rest``), the same families are also read at
 every common step (``step025k`` ... ``step225k``: same compute) and at 1/4, 1/2, 3/4 of the
 epoch-matched step (``em_x0.25`` ...: same number of epochs), and ``trajectory.csv`` holds
@@ -16,7 +21,8 @@ every checkpoint of every run (metric against training step).
   fraction  F010 F025 F050 F075 + N100 (46 MultiSinger-EN singers): slope per doubling of hours
   singers   F0xx - N0xx at matched hours: effect of the number of singers
   seed      N010-s2 - N010, N100-s2 - N100: run-to-run variation (differences smaller than
-            this are not interpreted)
+            this are not interpreted). Named ``seed + singer draw`` where the two runs also have
+            other training clips (N010-s2 of the 66-singer study draws other singers)
   steps     final - epoch_matched of each run (same data, more steps)
   release   the released checkpoint, as a reference point; each run - release
 
@@ -50,7 +56,7 @@ from pathlib import Path
 
 import numpy as np
 
-from scaling.common import SPLITS_DIR, read_json
+from scaling.common import SPLITS_DIR, read_json, write_json_atomic
 from scaling import eval_common as ec
 
 SPK = [("secs", "Target SECS norm (%)", "pct"), ("secs_raw", "Target SECS raw", "f3"),
@@ -68,6 +74,11 @@ FT_PAIRS = [("R000", "R100"), ("R000-s2", "R100-s2")]          # few -> many sin
 CD_PAIRS = [("N010", "N100"), ("N010-s2", "N100-s2")]          # the two ends of the nested curve
 CD_RE = re.compile(r"^(?P<base>.+)-cd(?P<S>\d+)_step(?P<step>\d+)$")
 tag = lambda r, s: f"{r}_step{s:07d}"
+
+
+def seed_test(runs, a, b):
+    same = runs[a].get("clips_sha256") == runs[b].get("clips_sha256") or "cooldowns" not in runs[a]
+    return "seed" if same else "seed + singer draw"
 
 
 def wide(d, metric, pts):
@@ -137,7 +148,7 @@ def analyse(d, k, reads, present, runs, tagd, points, slopes, tests):
         block = [dict(test="vs N000", a=fam[0], b=r, **paired(d, k, ck[fam[0]], ck[r])) for r in fam[1:]]
         block += [dict(test="singers (same hours)", a=a, b=b, **paired(d, k, ck[a], ck[b]))
                   for a, b in SAME_HOURS if ck.get(a) in present and ck.get(b) in present]
-        block += [dict(test="seed", a=a, b=b, **paired(d, k, ck[a], ck[b]))
+        block += [dict(test=seed_test(runs, a, b), a=a, b=b, **paired(d, k, ck[a], ck[b]))
                   for a, b in SEEDS if ck.get(a) in present and ck.get(b) in present]
         add_holm(block, tests, dict(tagd, reading=reading))
         if "release" in present:                 # each run against the released checkpoint (own Holm family)
@@ -194,6 +205,14 @@ def cooldown_branches(checkpoints, runs):
     out = {}
     for name, b in sorted(found.items()):
         r = runs[b["base"]]
+        if "cooldowns" in r:                 # planned branches: start, length and reading from runs.json
+            plan = [(schedule, p) for schedule, ps in r["cooldowns"].items() for p in ps if p["from_step"] == b["S"]]
+            assert len(plan) == 1, f"{name}: {len(plan)} planned branches start at {b['S']}"
+            schedule, p = plan[0]
+            assert max(b["steps"]) <= b["S"] + p["steps"], f"{name}: longer than planned ({p['steps']} updates)"
+            out[name] = dict(name=name, base=b["base"], S=b["S"], steps=sorted(b["steps"]), trunk=tag(b["base"], b["S"]),
+                             end=tag(name, b["S"] + p["steps"]), at=p["readings"], schedule=schedule)
+            continue
         out[name] = dict(name=name, base=b["base"], S=b["S"], steps=sorted(b["steps"]), trunk=tag(b["base"], b["S"]),
                          end=tag(name, max(b["steps"])),
                          at=[x for x, s in (("epoch_matched", r["epoch_matched_step"]), ("final", r["steps"]))
@@ -201,7 +220,17 @@ def cooldown_branches(checkpoints, runs):
     return out
 
 
-def analyse_cooldown(d, k, reads, branches, present, runs, tagd, points, slopes, tests):
+def cooldown_readings(branches):
+    """Reading -> run -> end of its branch, and the same for the trunk snapshots the branches start from."""
+    schedules = {b["schedule"] for b in branches.values()}
+    if len(schedules) != 1:
+        raise SystemExit(f"checkpoints of several cooldown schedules {sorted(schedules)}: score one schedule at a time")
+    at = {x: [b for b in branches.values() if x in b["at"]] for x in ("epoch_matched", "final")}
+    ends = {x: {b["base"]: b["end"] for b in bs} for x, bs in at.items()}
+    return ends, {f"trunk@{x}": {b["base"]: b["trunk"] for b in bs} for x, bs in at.items()}
+
+
+def analyse_cooldown(d, k, main, branches, present, runs, tagd, points, slopes, tests):
     """Cooldown branches: each branch end vs its trunk; the N010 -> N100 gap before / after."""
     cks = [tag(n, s) for n, b in branches.items() for s in b["steps"] if tag(n, s) in present]
     if not cks:
@@ -213,7 +242,7 @@ def analyse_cooldown(d, k, reads, branches, present, runs, tagd, points, slopes,
     if block:
         add_holm(block, tests, dict(tagd, reading="cooldown"))
     for reading in ("epoch_matched", "final"):
-        before = reads[reading]
+        before = {b["base"]: b["trunk"] for b in branches.values() if reading in b["at"]}
         after = {b["base"]: b["end"] for b in branches.values() if reading in b["at"] and b["end"] in present}
         block = []
         for a, b in CD_PAIRS:
@@ -227,7 +256,8 @@ def analyse_cooldown(d, k, reads, branches, present, runs, tagd, points, slopes,
             block.append(dict(test="cooldown: change of the gap", a=f"{a} {b}", b=f"{a} {b} cooled",
                               **contrast(d, k, {after[b]: 1, after[a]: -1, before[b]: -1, before[a]: 1})))
         name = lambda r: after[r].rsplit("_step", 1)[0]
-        block += [dict(test="seed after cooldown", a=name(a), b=name(b), **paired(d, k, after[a], after[b]))
+        # with the branch ends as the main reading this difference is already in its ``seed`` tests
+        block += [] if main == "cooldown" else [dict(test="seed after cooldown", a=name(a), b=name(b), **paired(d, k, after[a], after[b]))
                   for a, b in SEEDS if a in after and b in after]
         if block:
             add_holm(block, tests, dict(tagd, reading=f"cooldown@{reading}"))
@@ -303,6 +333,9 @@ def main():
     ap.add_argument("--runs_json", default=str(SPLITS_DIR / "runs.json"))
     ap.add_argument("--ref_modes", default="ref20,ref1")
     ap.add_argument("--subset", default=None, help="file with one pair_id per line: score only these pairs")
+    ap.add_argument("--main", default="auto", choices=["auto", "trunk", "cooldown"],
+                    help="checkpoints of the readings epoch_matched and final (auto: cooldown when runs.json "
+                         "plans cooldowns and branch checkpoints are present)")
     ap.add_argument("--strata", default="full", choices=["all", "gender", "full"],
                     help="all: pooled only; gender: + target gender; full: + corpus and corpus x gender")
     ap.add_argument("--out", required=True)
@@ -331,7 +364,8 @@ def main():
                    if ((df.corpus == c) & (df.tgt_gender == g)).any()]
     print("strata:", ", ".join(f"{n} ({(df if m is None else df[m]).group.nunique()} targets)" for n, m in strata))
     encoders = [c[len("secs_raw_"):] for c in df.columns if c.startswith("secs_raw_")]
-    runs = read_json(args.runs_json)["runs"]
+    # HT1 (model comparison) shares runs.json with the scaling runs but is not part of this study
+    runs = {r: v for r, v in read_json(args.runs_json)["runs"].items() if not r.startswith("HT1")}
     scratch = {r: v for r, v in runs.items() if not v.get("init")}     # the extra readings: from-scratch runs
     READ = {"epoch_matched": {r: tag(r, v["epoch_matched_step"]) for r, v in runs.items()},
             "final": {r: tag(r, v["steps"]) for r, v in runs.items()}}
@@ -342,6 +376,15 @@ def main():
         extra[f"em_x{frac}"] = {r: tag(r, round(v["epoch_matched_step"] * frac)) for r, v in scratch.items()}
     all_present = set(df.checkpoint)
     branches = cooldown_branches(all_present, runs)
+    planned = bool(branches) and all("schedule" in b for b in branches.values())
+    assert args.main != "cooldown" or planned, "--main cooldown needs branch checkpoints and their plan in runs.json"
+    main_reading = "cooldown" if planned and args.main != "trunk" else "trunk"
+    if main_reading == "cooldown":
+        ends, trunks = cooldown_readings(branches)
+        READ = {x: {r: ends[x].get(r) for r in runs} for x in ends}
+        READ.update({x: v for x, v in trunks.items() if set(v.values()) & all_present})
+        for x, v in ends.items():
+            print(f"{x}: cooldown ends of", ", ".join(r for r in runs if v.get(r) in all_present) or "no run")
     if branches:
         print("cooldown branches:", ", ".join(f"{n} (from {b['S']}, steps {b['steps']}, reading {'/'.join(b['at'])})"
                                               for n, b in branches.items()))
@@ -351,6 +394,7 @@ def main():
     READ.update({k: v for k, v in extra.items() if set(v.values()) & all_present})
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(out / "readings.json", dict(main=main_reading, readings={k: READ[k] for k in ("epoch_matched", "final")}))
 
     # one long table: metric columns per encoder become (encoder, metric) blocks; F0 metrics once
     blocks = [(e, {m: f"{m}_{e}" for m, _, _ in SPK}, SPK) for e in encoders] + [("F0", {m: m for m, _, _ in F0M}, F0M)]
@@ -363,7 +407,8 @@ def main():
     for stratum, mask in strata:
         ds = df if mask is None else df[mask]
         one_corpus = ds.corpus.nunique() == 1           # steps / trajectory only within one corpus
-        reads = READ if one_corpus else {k: READ[k] for k in ("epoch_matched", "final")}
+        reads = READ if one_corpus else {k: v for k, v in READ.items()
+                                          if k in ("epoch_matched", "final") or k.startswith("trunk@")}
         for mode in args.ref_modes.split(","):
             dm = ds[ds.ref_mode == mode]
             if dm.empty:
@@ -377,7 +422,7 @@ def main():
                     tagd = dict(stratum=stratum, ref_mode=mode, encoder=enc, metric=k)
                     analyse(d, k, reads, present, runs, tagd, points, slopes, tests)
                     analyse_finetune(d, k, reads, present, runs, tagd, slopes, tests)
-                    analyse_cooldown(d, k, reads, branches, present, runs, tagd, points, slopes, tests)
+                    analyse_cooldown(d, k, main_reading, branches, present, runs, tagd, points, slopes, tests)
                     if one_corpus:                   # every checkpoint of every run, against its step
                         cks = sorted((c for c in present if c in run_of), key=lambda c: run_of[c])
                         for r_ in per_point(d, k, cks):

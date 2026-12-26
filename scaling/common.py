@@ -149,6 +149,9 @@ def git_info(repo=REPO_DIR):
         except Exception:
             return None
     status = run("status", "--porcelain", "--untracked-files=no")
+    stamp = Path(repo) / "COMMIT"              # the assets hold no .git: 00_assets writes the commit here
+    if stamp.is_file():
+        return {"commit": stamp.read_text().strip(), "branch": None, "dirty": None}
     return {"commit": run("rev-parse", "HEAD"), "branch": run("rev-parse", "--abbrev-ref", "HEAD"),
             "dirty": None if status is None else bool(status)}
 

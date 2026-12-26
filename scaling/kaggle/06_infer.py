@@ -1,7 +1,7 @@
 # %% [markdown]
 # # HQ-SVC scaling · 06 infer (offline, GPU)
 #
-# Converts every evaluation pair with every checkpoint (22 exported + the release
+# Converts every evaluation pair with every checkpoint (all exported + the release
 # checkpoint) and both reference modes (`ref20` main, `ref1` = the FreeSVC reference clip).
 # Noise is seeded per pair, so checkpoints differ only by their weights. See
 # `scaling/infer.py`. The session stops ~30 min before Kaggle's 12 h cap; to continue,
@@ -9,9 +9,9 @@
 # accounts, give each copy its own `CKPTS`.
 #
 # NUS-48E: attach the 05_eval_pairs_nus output instead of 05_eval_pairs (`CORPUS = "auto"`
-# picks the set from the attached output; no FreeSVC pack, no PopBuTFy needed) and the first
-# export (epoch-matched + final of every run); the release is converted too. NUS-48E has
-# only `ref20`.
+# picks the set from the attached output; no FreeSVC pack, no PopBuTFy needed). NUS-48E has only
+# `ref20`. The 05 outputs of the 46-singer study are used as they are: they do not depend on the
+# training singers.
 #
 # Disk: /kaggle/working holds ~20 GB. Outputs are FLAC (same 16-bit samples as wav, about half
 # the size) and the session stops cleanly (state "full") at `MAX_GB`. Then save the version and

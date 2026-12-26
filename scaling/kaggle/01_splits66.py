@@ -9,7 +9,6 @@
 # %%
 OLD_SPLITS = True            # False: HT1 runs only (no GTSinger-EN, so no scaling runs)
 SKIP_SILENT = True           # leave the near-silent clips out of every training list
-TRUNK_STEPS = 200_000        # constant-LR part of the scaling runs; change only after the HT1 LR test
 
 # %%
 # <<nb_common>>
@@ -18,7 +17,7 @@ TRUNK_STEPS = 200_000        # constant-LR part of the scaling runs; change only
 v1 = Path("/tmp/splits_v1")      # written by an extra cell in the copy that carries the lists
 if not v1.exists():
     v1 = find_one("/kaggle/input/**/ht2_runs").parent
-cmd = f"python -m scaling.build_splits66 --splits_v1 {v1} --out /kaggle/working/splits --trunk_steps {TRUNK_STEPS}"
+cmd = f"python -m scaling.build_splits66 --splits_v1 {v1} --out /kaggle/working/splits"
 if not SKIP_SILENT:
     cmd += " --keep_silent"
 if OLD_SPLITS:

@@ -8,7 +8,8 @@ per set (``scaling_popbutfy``, ...) when several sets were read together:
 
   scaling      metric against training singers (nested runs) and hours (F runs + N100), at the
                epoch-matched and final checkpoints, 95 % CI; seeds as open markers; the
-               released checkpoint as a dashed line
+               released checkpoint as a dashed line. The checkpoints are those of ``readings.json``
+               (cooldown ends in the 66-singer study)
   trajectory   metric against training step for every run (needs the extra snapshots), one
                panel per family; the ring is the epoch-matched snapshot (CIs in trajectory.csv)
   gender       metric per run for female and male targets (and per corpus when PopBuTFy and
@@ -88,6 +89,15 @@ def release_line(ax, P, metric, k, reading):
                     textcoords="offset points", ha="left", va="bottom", color=TEXT2, fontsize=7.5)
 
 
+def main_checkpoints(st, runs):
+    """Reading -> run -> checkpoint, as eval_stats read them; second value: "trunk" or "cooldown"."""
+    if (st / "readings.json").exists():
+        r = read_json(st / "readings.json")
+        return r["readings"], r["main"]
+    return {"epoch_matched": {r: tag(r, v["epoch_matched_step"]) for r, v in runs.items()},
+            "final": {r: tag(r, v["steps"]) for r, v in runs.items()}}, "trunk"
+
+
 def cooldown_branches(P, runs):
     """name -> base run, start step S, steps, readings it starts from (as in eval_stats)."""
     found = {}
@@ -98,8 +108,10 @@ def cooldown_branches(P, runs):
             b["steps"].add(int(m["step"]))
     for n, b in found.items():
         r = runs[b["base"]]
-        b["steps"] = sorted(b["steps"])
-        b["at"] = [x for x, s in (("epoch_matched", r["epoch_matched_step"]), ("final", r["steps"])) if s == b["S"]]
+        b["steps"], b["trunk"] = sorted(b["steps"]), tag(b["base"], b["S"])
+        planned = [p for ps in r.get("cooldowns", {}).values() for p in ps if p["from_step"] == b["S"]]
+        b["at"] = planned[0]["readings"] if planned else \
+            [x for x, s in (("epoch_matched", r["epoch_matched_step"]), ("final", r["steps"])) if s == b["S"]]
     return dict(sorted(found.items()))
 
 
@@ -107,10 +119,10 @@ def point(R, c, k):
     return (R.at[c, "mean"] * k, R.at[c, "lo"] * k, R.at[c, "hi"] * k) if c in R.index else None
 
 
-def fig_scaling(plt, P, runs, out, encoder, mode, name="scaling"):
-    br = cooldown_branches(P, runs)
-    ck = {"epoch_matched": {r: tag(r, v["epoch_matched_step"]) for r, v in runs.items()},
-          "final": {r: tag(r, v["steps"]) for r, v in runs.items()}}
+def fig_scaling(plt, P, runs, ck, main_reading, out, encoder, mode, name="scaling"):
+    br = cooldown_branches(P, runs) if main_reading == "trunk" else {}      # else the lines are the branch ends
+    last = {int(c.rsplit("_step", 1)[1]) for c in ck["final"].values() if c}
+    final_label = "final" + (f" ({last.pop() // 1000}k)" if len(last) == 1 else "")
     fams = [("nested", NESTED, "n_singers", "Training singers (log scale)"),
             ("fraction", FRACTION, "hours", "Training hours (log scale)")]
     fig, axes = plt.subplots(2, len(METRICS), figsize=(11.5, 5.6), squeeze=False)
@@ -122,7 +134,7 @@ def fig_scaling(plt, P, runs, out, encoder, mode, name="scaling"):
                 R = Q[Q.reading == reading].set_index("checkpoint")
                 xs, ys, lo, hi = [], [], [], []
                 for r in members:
-                    c = ck[reading][r]
+                    c = ck[reading].get(r)
                     if c in R.index:
                         xs.append(runs[r][xkey] * 2 ** dx)
                         ys.append(R.at[c, "mean"] * k)
@@ -132,7 +144,7 @@ def fig_scaling(plt, P, runs, out, encoder, mode, name="scaling"):
                     ys, lo, hi = map(np.array, (ys, lo, hi))
                     ax.errorbar(xs, ys, yerr=[ys - lo, hi - ys], color=color, marker="o", ms=5.5, lw=1.6,
                                 elinewidth=1.0, capsize=0, zorder=3,
-                                label={"epoch_matched": "epoch-matched", "final": "final (250k)"}[reading])
+                                label={"epoch_matched": "epoch-matched", "final": final_label}[reading])
                 for s, parent in SEEDS.items():          # second seed: open marker at the parent's x
                     c = ck[reading].get(s)
                     if parent in members and c in R.index:
@@ -222,14 +234,15 @@ def fig_trajectory(plt, T, P, runs, out, encoder, mode, name="trajectory"):
     plt.close(fig)
 
 
-def fig_gender(plt, P, runs, out, encoder, mode, reading):
+def fig_gender(plt, P, runs, ck, out, encoder, mode, reading):
     S = P[P.stratum.str.contains("tgt_")]
     if S.empty:
         print("gender: no target-gender strata in points.csv (eval_stats --strata all?): skipped")
         return
     groups = sorted({s.rsplit("tgt_", 1)[0] for s in S.stratum.unique()}, key=lambda g: (g != "", g))
     order = ["release"] + [r for r in NESTED + list(SEEDS) + FRACTION[:-1] if r in runs]
-    tag = lambda r: "release" if r == "release" else f"{r}_step{runs[r]['epoch_matched_step' if reading == 'epoch_matched' else 'steps']:07d}"
+    order = [r for r in order if r == "release" or ck[reading].get(r) in set(S.checkpoint)]
+    tag = lambda r: "release" if r == "release" else ck[reading][r]
     mets = METRICS[:3]
     fig, axes = plt.subplots(len(groups), len(mets), figsize=(12, 3.1 * len(groups) + 0.4), squeeze=False)
     for i, g in enumerate(groups):
@@ -348,6 +361,9 @@ def fig_cooldown(plt, P, runs, out, encoder, mode, name="cooldown"):
     if not br:
         print(f"{name}: no cooldown branches in points.csv: skipped")
         return
+    if not any(b["trunk"] in set(P.checkpoint) or len(b["steps"]) > 1 for b in br.values()):
+        print(f"{name}: only the branch ends were converted: skipped")
+        return
     fig, axes = plt.subplots(1, len(METRICS), figsize=(12.5, 3.6), squeeze=False)
     bases = sorted({SEEDS.get(b["base"], b["base"]) for b in br.values()}, key=lambda r: runs[r]["n_singers"])
     colors = dict(zip(bases, ramp(len(bases)) if len(bases) > 2 else [RAMP[1], RAMP[4]][:len(bases)]))
@@ -356,15 +372,14 @@ def fig_cooldown(plt, P, runs, out, encoder, mode, name="cooldown"):
         Q = P[(P.metric == m) & (P.encoder == enc)]
         C = Q[Q.reading == "cooldown"].set_index("checkpoint")
         for n, b in br.items():
-            reading = b["at"][0] if b["at"] else "final"
-            R = Q[Q.reading == reading].set_index("checkpoint")
+            R = Q[Q.checkpoint == b["trunk"]].drop_duplicates("checkpoint").set_index("checkpoint")
             S, end = b["S"], b["steps"][-1]
-            pts = [(0.0, point(R, tag(b["base"], S), k))] + [((s - S) / (end - S), point(C, tag(n, s), k)) for s in b["steps"]]
+            pts = [(0.0, point(R, b["trunk"], k))] + [((s - S) / (end - S), point(C, tag(n, s), k)) for s in b["steps"]]
             pts = [(x, v) for x, v in pts if v]
             if len(pts) < 2:
                 continue
             parent, seed2 = SEEDS.get(b["base"], b["base"]), b["base"] in SEEDS
-            final_branch = S == runs[b["base"]]["steps"] and S != runs[b["base"]]["epoch_matched_step"]
+            final_branch = b["at"] == ["final"]
             c = colors[parent]
             xs = np.array([x for x, _ in pts]) + (0.02 if seed2 else 0) + (0.04 if final_branch else 0)
             ys, lo, hi = (np.array([v[i] for _, v in pts]) for i in range(3))
@@ -378,7 +393,7 @@ def fig_cooldown(plt, P, runs, out, encoder, mode, name="cooldown"):
         ax.set_title(lab, loc="left")
     fig.legend(*axes[0][0].get_legend_handles_labels(), loc="upper center", ncol=min(len(br), 3),
                bbox_to_anchor=(0.5, 1.12), fontsize=7.5)
-    fig.suptitle(f"{mode}, {encoder} - LR cooldown branches (linear to 0 over 20% of the start step); "
+    fig.suptitle(f"{mode}, {encoder} - LR cooldown branches (linear to 0); "
                  "95% CI over target singers", x=0.01, ha="left", y=1.18, fontsize=8, color=TEXT2)
     fig.tight_layout()
     save(fig, out, name)
@@ -399,7 +414,8 @@ def main():
     st = Path(args.stats)
     out = Path(args.out) if args.out else st / "figures"
     out.mkdir(parents=True, exist_ok=True)
-    runs = read_json(args.runs_json)["runs"]
+    runs = {r: v for r, v in read_json(args.runs_json)["runs"].items() if not r.startswith("HT1")}
+    ck, main_reading = main_checkpoints(st, runs)
     P = pd.read_csv(st / "points.csv")
     T = pd.read_csv(st / "trajectory.csv") if (st / "trajectory.csv").exists() else pd.DataFrame()
     for D in (P, T):
@@ -414,13 +430,13 @@ def main():
         sfx, lab = ("", args.ref_mode) if st_ == "all" else (f"_{st_}", f"{args.ref_mode}, {st_}")
         if st_ == "all" and len(strata) > 1:
             lab += ", all sets pooled"
-        fig_scaling(plt, P[P.stratum == st_], runs, out, args.encoder, lab, "scaling" + sfx)
+        fig_scaling(plt, P[P.stratum == st_], runs, ck, main_reading, out, args.encoder, lab, "scaling" + sfx)
         Ts = T[T.stratum == st_] if len(T) else T     # trajectories exist only within one set
         if len(Ts):
             fig_trajectory(plt, Ts, P[P.stratum == st_], runs, out, args.encoder, lab, "trajectory" + sfx)
         fig_finetune(plt, Ts, P[P.stratum == st_], runs, out, args.encoder, lab, args.reading, "finetune" + sfx)
         fig_cooldown(plt, P[P.stratum == st_], runs, out, args.encoder, lab, "cooldown" + sfx)
-    fig_gender(plt, P, runs, out, args.encoder, args.ref_mode, args.reading)
+    fig_gender(plt, P, runs, ck, out, args.encoder, args.ref_mode, args.reading)
 
 
 if __name__ == "__main__":

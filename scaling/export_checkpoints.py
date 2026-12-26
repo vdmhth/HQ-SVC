@@ -9,10 +9,11 @@ loads: each exported file is loaded back through ``load_hq_svc`` itself and comp
 tensor by tensor with the snapshot.
 
     python -m scaling.export_checkpoints --runs_root /kaggle/input [ROOT ...] --out /kaggle/working \
-        [--steps paper|final|epoch_matched|grid|all|rest|25000,50000] [--raw_steps none|...] [--only N010,N100] \
+        [--steps ends|paper|final|epoch_matched|grid|all|rest|25000,50000] [--raw_steps none|...] [--only N010,N100] \
         [--code_commit 20df7a5 | "R*=65f7e4d,*=20df7a5"] [--assets_manifest .../assets/manifest.json]
 
 Steps:
+  ends           the end of every cooldown branch, nothing of the trunks (66-singer study)
   paper          epoch-matched step + 250k of every run (default; 22 files, ~5.3 GB: N100 and N100-s2 have one)
   final          250k
   epoch_matched  epoch-matched step (N100: 250k)
@@ -84,7 +85,7 @@ def info_steps(info, spec):
     if not info.get("cooldown"):
         return wanted_steps(info["run"], spec)
     mid, end = branch_steps(info)
-    pick = {"paper": [end], "final": [end], "epoch_matched": [end], "all": [mid, end], "grid": [mid, end],
+    pick = {"ends": [end], "paper": [end], "final": [end], "epoch_matched": [end], "all": [mid, end], "grid": [mid, end],
             "rest": [mid]}
     if spec in pick:
         return pick[spec]
@@ -112,6 +113,8 @@ def snapshot_roles(run, step):
 
 def wanted_steps(run, spec):
     have = run["snapshot_steps"]
+    if spec == "ends":
+        return []
     if spec == "paper":
         return sorted({run["epoch_matched_step"], run["steps"]})
     if spec == "final":
@@ -143,7 +146,14 @@ def copy_run_files(src, dst):
     return n
 
 
-def find_runs(roots, only):
+def progress(d):
+    f = d / "STATUS.json"
+    s = read_json(f) if f.exists() else {}
+    return s.get("state") == "done", s.get("step", 0)
+
+
+def find_runs(roots, only, version=None):
+    """{label: directory}. Of the sessions of one run (a stopped one and its continuation) the finished one counts."""
     runs = {}
     found = sorted({str(Path(p).resolve()) for root in roots for pat in ("*", "*/cooldown_*")
                     for p in glob.glob(str(Path(root) / "**" / "runs" / pat / "run_info.json"), recursive=True)})
@@ -153,8 +163,19 @@ def find_runs(roots, only):
         name, base, cd = run_label(info), info["run"]["name"], info.get("cooldown")
         if only and name not in only:
             continue
+        if version is not None and info["splits_version"] != version:
+            raise SystemExit(f"{d}: trained on splits version {info['splits_version']}, expected {version} "
+                             "(a run of another study: detach it)")
         if name in runs:
-            raise SystemExit(f"run {name} found twice: {runs[name]} and {d} (attach each run once)")
+            if (d / "STATUS.json").exists() and (runs[name] / "STATUS.json").exists() and \
+                    (d / "STATUS.json").read_bytes() == (runs[name] / "STATUS.json").read_bytes():
+                continue                         # carried over unchanged into the output of a later session
+            a, b = progress(runs[name]), progress(d)
+            if a[0] and b[0] or read_json(runs[name] / "run_info.json")["fingerprint"] != info["fingerprint"]:
+                raise SystemExit(f"run {name} found twice: {runs[name]} and {d} (attach each run once)")
+            print(f"[note] {name}: {runs[name]} (step {a[1]}) and {d} (step {b[1]}): the later one is used", flush=True)
+            if b < a:
+                continue
         if cd:
             assert d.parent.name == base and d.name == f"cooldown_{cd['from_step']:07d}_{cd['steps']}", \
                 f"{d} holds the cooldown run_info of {name}"
@@ -197,6 +218,7 @@ def main():
     ap.add_argument("--only", default=None, help="comma-separated run names (default: every run found)")
     ap.add_argument("--code_commit", default=None,
                     help='commit of the training code, recorded as given: one commit, or "PATTERN=commit,..." per run name')
+    ap.add_argument("--splits_version", type=int, default=None, help="refuse runs trained on another version of the splits")
     ap.add_argument("--assets_manifest", default=None, help="assets/manifest.json of the training sessions")
     ap.add_argument("--no_verify", action="store_true", help="skip the load_hq_svc check (needs the repo env)")
     ap.add_argument("--allow_missing", action="store_true", help="exit 0 even if requested snapshots are absent")
@@ -204,7 +226,7 @@ def main():
     args = ap.parse_args()
 
     only = set(args.only.split(",")) if args.only else None
-    runs = find_runs(args.runs_root, only)
+    runs = find_runs(args.runs_root, only, args.splits_version)
     if not runs:
         raise SystemExit(f"no runs/<RUN>/run_info.json under {args.runs_root}")
     if only and only - set(runs):
@@ -281,7 +303,8 @@ def main():
                                       "steps_per_epoch", "epoch_matched_step")},
             splits_version=info["splits_version"], splits_sha256=info["splits_sha256"],
             fingerprint=info["fingerprint"], config=info["config"],
-            training_code_commit=commit_for(name, args.code_commit),
+            training_code_commit=(commit_for(name, args.code_commit) if args.code_commit else
+                                  next((s["git"]["commit"] for s in reversed(sessions) if s.get("git")), None)),
             assets=None if assets is None else {"code": assets.get("code"), "hf": {k: assets["hf"][k] for k in ("repo", "revision")}},
             training_sessions=sessions,
             verified_with_load_hq_svc=not args.no_verify,
@@ -299,7 +322,7 @@ def main():
         old = read_json(out / "index.json")["files"] if (out / "index.json").exists() else []
         merged = {e["path"]: e for e in old + index}
         files = [merged[k] for k in sorted(merged)]
-        write_json_atomic(out / "index.json", dict(steps=args.steps, raw_steps=args.raw_steps, files=files))
+        write_json_atomic(out / "index.json", dict(splits_version=args.splits_version, steps=args.steps, raw_steps=args.raw_steps, files=files))
         with open(out / "SHA256SUMS", "w", encoding="utf-8", newline="\n") as f:   # LF: sha256sum -c
             f.writelines(f"{e['sha256']}  {e['path']}\n" for e in files)
     print(f"exported {len(plan)} checkpoints and {len(raw)} raw snapshots to {out}; missing {len(missing)}", flush=True)
