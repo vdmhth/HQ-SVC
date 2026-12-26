@@ -8,11 +8,15 @@
 # Output: `/kaggle/working/features/<SHARD>/part_*.npz` + `shard.json`. If a session
 # stops early, attach this notebook's previous output as `RESUME_FROM` and run again:
 # finished parts are copied and skipped.
+#
+# Several processes share the GPU, each with its own audio workers. The log says how many and ends
+# with the seconds spent. Parts made with an earlier copy of this notebook stay valid.
 
 # %%
 SHARD = "ms1"                # ms1 | ms2 | ms3 | ms4 (gt | pb only to redo the old shards)
 RESUME_FROM = None           # e.g. "/kaggle/input/**/hqsvc-prep-ms1/features/ms1"
 LIMIT = None                 # pilot: e.g. 64 clips
+PROCS = None                 # extractor processes sharing the GPU(s); None: chosen from the CPUs; fewer if out of memory
 ROOTS = {                    # ms: the lead_partN folders are found by themselves
     "gt": "/kaggle/input/**/gtsinger-en/English",
     "pb": "/kaggle/input/**/popbutfy/data",
@@ -47,7 +51,7 @@ else:
     root = find_one(ROOTS[group])
 roots = f"--root {group}={root}"
 sh(f"python -m scaling.preprocess --shard {SHARD} --out {OUT} --pretrain_dir {PRETRAIN} {roots} "
-   f"--deadline_unix {DEADLINE}" + (f" --limit {LIMIT}" if LIMIT else ""))
+   f"--deadline_unix {DEADLINE}" + (f" --limit {LIMIT}" if LIMIT else "") + (f" --procs {PROCS}" if PROCS else ""))
 
 # %%
 meta = json.loads((OUT / SHARD / "shard.json").read_text())
