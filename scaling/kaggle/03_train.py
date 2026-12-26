@@ -1,64 +1,96 @@
 # %% [markdown]
-# # HQ-SVC scaling · 03 train (offline, GPU)
+# # HQ-SVC · 03 train (offline, GPU)
 #
-# One run per notebook copy; only the first cell changes. The session stops itself
-# ~30 min before Kaggle's 12 h cap (latest.pt is also written every 30 min), so
-# "Save Version" always keeps the output. To continue, attach this notebook's previous
-# output and set `RESUME_FROM`; training resumes bit-for-bit (batches depend only on
-# (seed, step); model, optimizer and RNG states are restored).
+# One run per notebook copy; only the first cell changes. Attach `00_assets`, the splits
+# (`01_splits66`) and the feature shards: `ms1`..`ms4` for HT1, plus `gt` and `pb` for the scaling
+# runs. The features sit in GPU memory: about 33 GB for HT1, 45 GB for N100.
 #
-# **Cooldown branch** (robustness check): attach the trunk run's last output, set `RUN`,
-# `COOLDOWN = "em"` or `"final"` and `TRUNK_FROM`. The branch starts from the full snapshot
-# (model + optimizer) at that step and writes `runs/<RUN>/cooldown_<S>_<L>/`. To continue
-# it, set `RESUME_FROM` to that cooldown folder of the previous session.
+# The run is a trunk at constant LR followed by its cooldown branches, one after the other in the
+# same session. A finished stage is skipped, so to continue a stopped session attach its output,
+# set `RESUME_FROM` and run again: every stage resumes bit-for-bit. The session stops itself
+# ~30 min before Kaggle's 12 h cap (latest.pt is also written every 30 min).
 
 # %%
-RUN = "N010"                 # N000 N010 N025 N050 N075 N100 | N010-s2 N100-s2 | F010 F025 F050 F075 | R000 R000-s2 R100 R100-s2 (fine-tune from the release)
-RESUME_FROM = None           # e.g. "/kaggle/input/**/hqsvc-train-n010/runs/N010"
+RUN = "HT1"                  # HT1 | HT1-ft | N000 N010 N025 N050 N075 N100 | N010-s2 N100-s2 | F010 F025 F050 F075
+BRANCHES = "auto"            # cooldown branches [(from_step, n_steps), ...]; "auto": HT1 = the LR test
+                             # (200k + 50k, 150k + 100k), HT1-ft = none, scaling runs = em and final
+COOLDOWN_FRACTION = 0.25     # scaling runs: branch length / from_step (200k -> 50k; use 2/3 for 150k -> 100k)
+RESUME_FROM = None           # e.g. "/kaggle/input/**/runs/HT1"
 FEATURES = "/kaggle/input/**/features/*/shard.json"     # every attached 02_preprocess output (any name)
 BENCH_STEPS = 30             # speed check before training (0 to skip)
-MAX_STEPS = None             # pilot only, e.g. 2000; None = full run
-COOLDOWN = None              # robustness branch (WSD, GUIDELINES 6.2): "em" | "final" | (from_step, n_steps)
-COOLDOWN_FRACTION = 0.2      # "em" / "final": the LR decays linearly to 0 over this fraction of from_step
-TRUNK_FROM = None            # cooldown: input path of the trunk run directory (holds snapshots/), e.g. "/kaggle/input/**/runs/N010"
+MAX_STEPS = None             # pilot only, e.g. 2000 (trunk only); None = full run
 
 # %%
 # <<nb_common>>
 
 # %%
-assert Path("scaling/splits/clips.tsv").exists(), "attach the splits dataset (local scaling/splits/)"
-from scaling.common import deadline_from_session
+assert Path("scaling/splits/clips.tsv").exists(), "attach the splits (output of 01_splits66)"
+from scaling.common import deadline_from_session, read_tsv
 DEADLINE = deadline_from_session(cap_h=12.0, safety_min=30.0)
+meta = json.loads(Path("scaling/splits/runs.json").read_text())
+assert meta["version"] == 2, "these are the splits of the 46-singer study"
+run = meta["runs"][RUN]
+if BRANCHES == "auto":
+    if RUN == "HT1":
+        BRANCHES = [(200_000, 50_000), (150_000, 100_000)]
+    elif run["kind"] == "finetune":
+        BRANCHES = []
+    else:
+        BRANCHES = [(s, round(COOLDOWN_FRACTION * s)) for s in sorted({run["steps"], run["epoch_matched_step"]}, reverse=True)]
+
 feature_dirs = sorted(str(Path(p).parent) for p in glob.glob(FEATURES, recursive=True))
 names = [Path(d).name for d in feature_dirs]
 print("feature shards:", names)
 assert len(names) == len(set(names)), f"same shard attached twice: {feature_dirs}"
+shards = {r["clip_id"]: r["shard"] for r in read_tsv("scaling/splits/clips.tsv")}
+lists = [run["clips_file"]] + [run[k] for k in ("dev_clips_file",) if k in run]
+need = {shards[i] for f in lists for i in Path("scaling/splits", f).read_text().splitlines()}
+need |= set() if "dev_clips_file" in run else {"pb"}
+assert need <= set(names), f"attach the feature shards {sorted(need - set(names))}"
+clips_sha = __import__("hashlib").sha256(Path("scaling/splits/clips.tsv").read_bytes()).hexdigest()
 for d in feature_dirs:
     m = json.loads((Path(d) / "shard.json").read_text())
     assert m["complete"], f"shard {m['shard']} incomplete"
+    if m["shard"].startswith("ms"):      # the 46-singer study also has shards called ms1..ms4
+        n = sum(s == m["shard"] for s in shards.values())
+        assert m["n_requested"] == n, f"{d}: {m['n_requested']} clips, expected {n} (features of the old study?)"
+        if m["clips_tsv_sha256"] != clips_sha:
+            print("[note]", m["shard"], "was extracted with another clips.tsv (same clip count)")
 if BENCH_STEPS:
     sh(f"python -m scaling.check_setup --pretrain_dir {PRETRAIN} --bench_steps {BENCH_STEPS}")
 
-cmd = (f"python -m scaling.train --run {RUN} --features {' '.join(feature_dirs)} "
-       f"--pretrain_dir {PRETRAIN} --out /kaggle/working/runs --deadline_unix {DEADLINE}")
-if RESUME_FROM:
-    cmd += f" --resume_from {find_one(RESUME_FROM)}"
-if MAX_STEPS:
-    cmd += f" --max_steps {MAX_STEPS}"
-if COOLDOWN:
-    if isinstance(COOLDOWN, str):
-        r = json.loads(Path("scaling/splits/runs.json").read_text())["runs"][RUN]
-        S = {"em": r["epoch_matched_step"], "final": r["steps"]}[COOLDOWN]
-        COOLDOWN = (S, round(COOLDOWN_FRACTION * S))
-    print(f"cooldown branch of {RUN}: from step {COOLDOWN[0]}, {COOLDOWN[1]} updates", flush=True)
-    assert TRUNK_FROM or RESUME_FROM, "a new cooldown branch needs TRUNK_FROM (the trunk's snapshots/)"
-    cmd += f" --cooldown_from_step {COOLDOWN[0]} --cooldown_steps {int(COOLDOWN[1])}"
-    if TRUNK_FROM:
-        cmd += f" --trunk_dir {find_one(TRUNK_FROM)}"
-sh(cmd)
+# %%
+RUNS = Path("/kaggle/working/runs")
+if RESUME_FROM and not (RUNS / RUN).exists():
+    shutil.copytree(find_one(RESUME_FROM), RUNS / RUN)
+
+
+def stage(branch=None):
+    """Run or resume the trunk or one cooldown branch; True when it is finished."""
+    d = RUNS / RUN / (f"cooldown_{branch[0]:07d}_{branch[1]}" if branch else "")
+    status = lambda: json.loads((d / "STATUS.json").read_text())["state"] if (d / "STATUS.json").exists() else None
+    if status() == "done":
+        print("already done:", d)
+        return True
+    cmd = (f"python -m scaling.train --run {RUN} --features {' '.join(feature_dirs)} "
+           f"--pretrain_dir {PRETRAIN} --out {RUNS} --deadline_unix {DEADLINE}")
+    if branch:
+        cmd += f" --cooldown_from_step {branch[0]} --cooldown_steps {branch[1]}"
+    elif MAX_STEPS:
+        cmd += f" --max_steps {MAX_STEPS}"
+    sh(cmd)
+    return status() == "done"
+
+
+for b in [None, *BRANCHES]:
+    if not stage(b):
+        print("stopped before the end: attach this output and set RESUME_FROM to continue")
+        break
 
 # %%
-run_dir = Path("/kaggle/working/runs") / RUN
+run_dir = RUNS / RUN
 for p in sorted(run_dir.rglob("STATUS.json")):
     print(p.relative_to(run_dir.parent), p.read_text())
-sh(f"du -sh {run_dir}; find {run_dir} -name 'step_*.pt' | sort | tail -5")
+for p in sorted(run_dir.rglob("val.jsonl")):
+    print(p.relative_to(run_dir.parent), "last:", p.read_text().splitlines()[-1])
+sh(f"du -sh {run_dir}; find {run_dir} -name 'step_*.pt' | sort")

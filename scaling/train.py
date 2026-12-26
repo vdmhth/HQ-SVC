@@ -14,7 +14,8 @@ Run directory ``<out>/<run>/``
   snapshots/step_*.pt   fixed grid from runs.json; steps in full_snapshot_steps keep the
                         optimizer too (starting points of the optional LR cooldown branch)
   logs/train.jsonl      mean losses every log_every steps
-  logs/val.jsonl        fixed-noise losses on the PopBuTFy dev windows (monitoring only)
+  logs/val.jsonl        fixed-noise losses on the dev windows: PopBuTFy, or the run's own
+                        ``dev_clips_file`` (monitoring only)
   logs/sessions.jsonl   one line per session (start/end step, reason, environment)
   STATUS.json           running | paused | done | failed
 
@@ -203,7 +204,12 @@ def main():
     bcfg = cfg["batch"]
     stream = WeightedPKStream(bank, seed, bcfg["P"], bcfg["K"], bcfg["crop_frames"])
 
-    dev_ids = [c["clip_id"] for c in clips if c["group"] == "pb" and c["usable"] == "1"]
+    if run.get("dev_clips_file"):                   # a run may name its own dev clips (HT1: valid singers)
+        dev_ids = [l for l in (Path(args.splits_dir) / run["dev_clips_file"]).read_text(encoding="utf-8").splitlines() if l]
+        assert sha256_bytes(("\n".join(dev_ids) + "\n").encode()) == run["dev_clips_sha256"], "dev list changed"
+        assert not set(dev_ids) & set(ids), "dev clips in the training list"
+    else:
+        dev_ids = [c["clip_id"] for c in clips if c["group"] == "pb" and c["usable"] == "1"]
     dev = FeatureBank(args.features, dev_ids, spk_of, device=bank_device) if dev_ids else None
     dev_batch = None
     if dev is not None and dev.n:

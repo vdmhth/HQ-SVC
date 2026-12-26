@@ -37,6 +37,7 @@ F0_CFG = dict(f0_extractor="rmvpe", sr=SR, block_size=HOP, f0_min=60, f0_max=120
 F0_INTERPOLATE = "full"
 # float32 = exactly what get_processed_file returns (no rounding; GUIDELINES 8, V6)
 STORE = {"mel": np.float32, "vq": np.float32, "f0": np.float32, "vol": np.float32}
+MAX_LENGTH_DIFF_S = 0.05
 STORE_NAMES = {k: np.dtype(v).name for k, v in STORE.items()}
 
 
@@ -182,6 +183,9 @@ def main():
                     and meta.get("store") == STORE_NAMES):
                 finished[k] = meta
     clip_path = lambda r: os.path.join(roots[r["root"]], r["relpath"])
+    no_audio = [clip_path(r) for r in rows if not os.path.isfile(clip_path(r))]
+    if no_audio:                                        # wrong or incomplete input: stop before the GPU work
+        raise SystemExit(f"{len(no_audio)}/{len(rows)} audio files not found, e.g. {no_audio[:3]}")
     pending = [clip_path(r) for k, chunk in enumerate(parts) if k not in finished for r in chunk]
     print(f"{len(finished)}/{len(parts)} parts already done; {len(pending)} clips to extract, "
           f"{args.load_workers} audio workers", flush=True)
@@ -201,7 +205,7 @@ def main():
             complete = False
             break
         t0 = time.time()
-        feats, kept, bad = [], [], []
+        feats, kept, bad, off = [], [], [], []
         for r in chunk:
             path = clip_path(r)
             pair = prefetch.get(j)
@@ -220,10 +224,13 @@ def main():
             else:
                 feats.append(f)
                 kept.append(r["clip_id"])
+                dt = f["mel"].shape[0] * HOP / SR - float(r["duration"])
+                if abs(dt) > MAX_LENGTH_DIFF_S:         # not the audio clips.tsv describes
+                    off.append([r["clip_id"], round(dt, 3)])
         if feats:
             write_part(npz, kept, feats)
         meta = dict(part=k, file=npz.name, requested_sha256=sha256_bytes("\n".join(ids).encode()),
-                    n=len(kept), failed=bad, sha256=sha256_file(npz) if feats else None,
+                    n=len(kept), failed=bad, length_mismatch=off, sha256=sha256_file(npz) if feats else None,
                     store=STORE_NAMES, seconds=round(time.time() - t0, 1))
         write_json_atomic(js, meta)
         part_meta.append(meta)
@@ -236,6 +243,7 @@ def main():
     write_json_atomic(out_dir / "shard.json", dict(
         shard=args.shard, complete=complete and len(part_meta) == len(parts),
         n_requested=len(rows), n_ok=sum(m["n"] for m in part_meta), failed=failed,
+        length_mismatch=[x for m in part_meta for x in m.get("length_mismatch", [])],
         parts=[{k: m[k] for k in ("file", "n", "sha256")} for m in part_meta],
         clips_tsv_sha256=sha256_file(Path(args.splits_dir) / "clips.tsv"),
         extractor=dict(sr=SR, encoder_sr=ENCODER_SR, hop=HOP, f0=F0_CFG, f0_interpolate=F0_INTERPOLATE,

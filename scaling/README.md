@@ -6,6 +6,28 @@ The model (`utils/models/models_v2_beta.HQ_SVC`) and the feature extractors
 (`utils/data_preprocessing.get_processed_file`) are the released HQ-SVC code, used
 unchanged. `git diff main -- utils/` is empty.
 
+## 66-singer study (branch `scaling-66`)
+
+The sections below describe the 46-singer study (kept on `main`). This branch retrains on the
+66-singer MultiSinger-EN (29,081 lead-vocal clips, 48 kHz mono). Model, extractors, sampler and
+batch are unchanged; what differs:
+
+| | |
+|---|---|
+| Lists | `01_splits66` / `scaling.build_splits66`: reads `splits_v1` and, from the old splits, only the GTSinger-EN and PopBuTFy rows |
+| Runs | `HT1` (50 training singers, no GTSinger-EN), `HT1-ft` (same clips from the release), and the scaling runs `N*` / `F*` with new lists |
+| Features | `ms1`..`ms4` must be extracted again (about 9.5 GB each); the old `gt` and `pb` shards are reused |
+| LR | constant 1.5e-4, then linear to 0; 250k updates in total. `HT1` trains both 200k + 50k and 150k + 100k from one trunk |
+| Dev | `HT1` is monitored on 40 clips of the 4 valid singers (`dev_clips_file`), the scaling runs on PopBuTFy |
+
+Clips with `eval_ok = 0` are never used as dev clips. Near-silent clips
+(`skip_clips.txt`, optional) are extracted but not trained on.
+
+Order: `00_assets` (internet on), `01_splits66`, `02_preprocess` x 4, `03_train`. Run names are
+shared with the earlier study, so never attach the outputs of both to one notebook.
+`preprocess` stops when audio files are missing and lists clips whose length differs from
+`clips.tsv` by more than 0.05 s.
+
 ## Recipe
 
 | | |

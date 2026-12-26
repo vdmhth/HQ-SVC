@@ -10,7 +10,7 @@
 
 # %%
 REPO_URL = "https://github.com/vdmhth/HQ-SVC.git"
-REF = "main"                       # branch or tag to clone (use the release tag for paper runs)
+REF = "scaling-66"                       # branch or tag to clone (use the release tag for paper runs)
 HF_REPO = "shawnpi/HQ-SVC"
 WHEELS = ["local-attention==1.9.3", "einops==0.8.0"]   # versions pinned in requirements.txt
 PYWORLD = "pyworld==0.3.5"
