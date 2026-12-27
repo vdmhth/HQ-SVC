@@ -26,10 +26,9 @@ Clips with `eval_ok = 0` are never used as dev clips. Near-silent clips
 
 Order: `00_assets` (internet on), `01_splits66`, `02_preprocess` x 4, then
 
-1. `03_train` with `COOLDOWN = None`: the trunks (200k updates). They keep the optimizer at the
-   start points of both schedules, so they do not wait for `HT1`.
-2. once `HT1` has picked the schedule, `03_train` with `COOLDOWN = "200k+50k"` or `"150k+100k"`
-   and the trunk outputs attached.
+1. `03_train` with `COOLDOWN = "200k+50k"`, the schedule `HT1` picked: trunk and cooldown branches of
+   three runs in one session (about 800k updates).
+2. a session that stops before the end is continued with its output attached and `RESUME_FROM` set.
 3. `04_export` (branch ends), `06_infer` once per test set, `07_eval`. The `05` outputs of the
    46-singer study are reused.
 

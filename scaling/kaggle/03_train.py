@@ -6,23 +6,21 @@
 # runs. The features sit in GPU memory: about 33 GB for HT1, 45 GB for N100.
 #
 # A run is a trunk at constant LR (200k updates) and cooldown branches (LR down to 0) that start from
-# it. `HT1` does both in one session. The scaling runs do them in two:
+# it. `HT1` trains both schedules. A scaling run trains the one HT1 picked, `COOLDOWN = "200k+50k"`:
+# its trunk, then one branch per reading (`final` and `epoch_matched`; N100 has one for both).
+# `COOLDOWN = None` trains the trunk only. A finished trunk that is attached is not trained again: the
+# branches read it in place.
 #
-# 1. `COOLDOWN = None` trains the trunks. They hold the start points of both cooldown schedules, so
-#    they do not wait for the LR test of HT1.
-# 2. `COOLDOWN = "200k+50k"` or `"150k+100k"`, the schedule HT1 picked, trains the branches. Attach
-#    the outputs with the finished trunks as well; nothing is copied from them.
-#
-# `RUN` may list several runs, trained one after the other (three trunks fit one session).
+# `RUN` may list several runs, trained one after the other (three runs with their branches are about
+# 800k updates, 10.5 h at 21 it/s). The `stages:` lines of the log say what this session will train.
 # A finished stage is skipped, so to continue a stopped session attach its output, set `RESUME_FROM`
 # and run again: every stage resumes bit-for-bit. The session stops itself ~30 min before Kaggle's
 # 12 h cap (latest.pt is also written every 30 min).
 
 # %%
-RUN = "HT1"                  # HT1 | HT1-ft | N000 N010 N025 N050 N075 N100 | N010-s2 N100-s2 | F010 F025 F050 F075
-                             # several: "N010,N100,F010"
-COOLDOWN = None              # scaling runs: None = trunk | "200k+50k" | "150k+100k" = branches of attached trunks
-                             # (HT1 always runs its trunk and both schedules, HT1-ft has no branch)
+RUN = "N010,N075,N100"       # HT1 | HT1-ft | N000 N010 N025 N050 N075 N100 | N010-s2 N100-s2 | F010 F025 F050 F075
+COOLDOWN = "200k+50k"        # scaling runs: trunk + the branches of this schedule | None = trunk only
+                             # HT1, HT1-ft: None (HT1 always runs its trunk and both schedules)
 RESUME_FROM = None           # e.g. "/kaggle/input/**/runs/HT1"; several runs: "/kaggle/input/**/runs/{RUN}"
 FEATURES = "/kaggle/input/**/features/*/shard.json"     # every attached 02_preprocess output (any name)
 BENCH_STEPS = 30             # speed check before training (0 to skip)
@@ -33,14 +31,37 @@ MAX_STEPS = None             # pilot only, e.g. 2000 (trunk only); None = full r
 
 # %%
 assert Path("scaling/splits/clips.tsv").exists(), "attach the splits (output of 01_splits66)"
+import torch
 from scaling.common import deadline_from_session, read_tsv
 DEADLINE = deadline_from_session(cap_h=12.0, safety_min=30.0)
 meta = json.loads(Path("scaling/splits/runs.json").read_text())
 assert meta["version"] == 2, "these are the splits of the 46-singer study"
 todo = [r.strip() for r in RUN.split(",")]
 assert set(todo) <= set(meta["runs"]), f"unknown run in {todo}; there are {sorted(meta['runs'])}"
-stages = []                                              # (run, None = trunk | (from_step, steps), trunk directory)
 RUNS = Path("/kaggle/working/runs")
+
+
+def is_done(d):
+    return (d / "STATUS.json").exists() and json.loads((d / "STATUS.json").read_text())["state"] == "done"
+
+
+def earlier_session(r):
+    """Directory of run r that RESUME_FROM names (copied below), or None."""
+    if not RESUME_FROM:
+        return None
+    pattern = RESUME_FROM.replace("{RUN}", r)
+    hits = [Path(p) for p in sorted(glob.glob(pattern, recursive=True))]
+    if COOLDOWN:                         # a finished trunk without branches is read in place, not copied
+        hits = [p for p in hits if not is_done(p) or any(p.glob("cooldown_*"))]
+    if not hits and len(todo) > 1:
+        print(f"[note] {r}: no earlier session to continue at {pattern}")
+        return None
+    assert len(hits) == 1 and hits[0].name == r, f"{pattern}: expected one directory of {r}, got {hits}"
+    return hits[0]
+
+
+stages = []                                              # (run, None = trunk | (from_step, steps), trunk directory)
+resume = {r: earlier_session(r) for r in todo}
 for r in todo:
     spec = meta["runs"][r]
     if "cooldowns" not in spec:
@@ -50,18 +71,38 @@ for r in todo:
     elif COOLDOWN is None:
         stages.append((r, None, None))
     else:
-        need_from = [(b["from_step"], b["steps"]) for b in spec["cooldowns"][COOLDOWN]]
-        trunks = [Path(p).parent for p in sorted(glob.glob(f"/kaggle/input/**/runs/{r}/run_info.json", recursive=True))
-                  if json.loads((Path(p).parent / "STATUS.json").read_text())["state"] == "done"]
-        assert len(trunks) == 1, f"{r}: attach the output with its finished trunk (once); found {trunks}"
-        for s, _ in need_from:
-            assert (trunks[0] / "snapshots" / f"step_{s:07d}.pt").exists(), f"{trunks[0]}: no snapshot at {s}"
-        stages += [(r, b, trunks[0]) for b in need_from]
+        attached = [Path(p).parent for p in sorted(glob.glob(f"/kaggle/input/**/runs/{r}/run_info.json", recursive=True))]
+        if any((d / "run_info.json").exists() for d in (RUNS / r, resume[r]) if d):
+            trunk = RUNS / r                             # trained here, or copied from the session being continued
+        elif attached:
+            assert len(attached) == 1 and is_done(attached[0]), \
+                f"{r}: attach one finished trunk, or set RESUME_FROM to continue an unfinished one; found {attached}"
+            trunk = attached[0]
+        else:
+            trunk = RUNS / r
+        branches = [(b["from_step"], b["steps"]) for b in spec["cooldowns"][COOLDOWN]]
+        if trunk == RUNS / r:
+            stages.append((r, None, None))
+        else:
+            print(f"{r}: trunk read from {trunk}")
+            for s, _ in branches:
+                assert (trunk / "snapshots" / f"step_{s:07d}.pt").exists(), f"{trunk}: no snapshot at {s}"
+        stages += [(r, b, trunk) for b in branches]
+
+
+def start_points(r):
+    """Trunk snapshots that keep the optimizer in the output: all, or those this session's schedule starts from."""
+    spec = meta["runs"][r]
+    if COOLDOWN is None or "cooldowns" not in spec:
+        return set(spec["full_snapshot_steps"])
+    return {b["from_step"] for b in spec["cooldowns"][COOLDOWN]}
+
+
 print("stages:", *[(r, f"cooldown {b[0]} + {b[1]}" if b else "trunk") for r, b, _ in stages], sep="\n  ")
 # saved output: 0.24 GB per snapshot, 0.72 GB with the optimizer (two of these stay per branch end + latest.pt)
 gb = 0.72
 for r, b, _ in stages:
-    full, n = len(meta["runs"][r]["full_snapshot_steps"]), len(meta["runs"][r]["snapshot_steps"])
+    full, n = len(start_points(r)), len(meta["runs"][r]["snapshot_steps"])
     gb += 0.96 if b else 0.72 * full + 0.24 * (n - full)
 print(f"output: about {gb:.1f} GB")
 assert gb < 19.5 or MAX_STEPS, "over Kaggle's 20 GB per output: list fewer runs"
@@ -89,24 +130,16 @@ if BENCH_STEPS:
     sh(f"python -m scaling.check_setup --pretrain_dir {PRETRAIN} --bench_steps {BENCH_STEPS}")
 
 # %%
-for r in todo if RESUME_FROM else []:
-    if not (RUNS / r).exists():
-        pattern = RESUME_FROM.replace("{RUN}", r)
-        found = [Path(p) for p in sorted(glob.glob(pattern, recursive=True))]
-        if COOLDOWN:                     # the attached trunks also match; they are read in place
-            found = [p for p in found if not (p / "run_info.json").exists()]
-        if len(todo) > 1 and not found:
-            print(f"[note] {r}: no earlier session at {pattern}, it starts from the beginning")
-            continue
-        assert len(found) == 1 and found[0].name == r, f"{pattern}: expected one directory of {r}, got {found}"
-        shutil.copytree(found[0], RUNS / r)
+for r, src in resume.items():
+    if src and not (RUNS / r).exists():
+        print("copying", src)
+        shutil.copytree(src, RUNS / r)
 
 
 def stage(run, branch=None, trunk=None):
     """Run or resume the trunk or one cooldown branch; True when it is finished."""
     d = RUNS / run / (f"cooldown_{branch[0]:07d}_{branch[1]}" if branch else "")
-    status = lambda: json.loads((d / "STATUS.json").read_text())["state"] if (d / "STATUS.json").exists() else None
-    if status() == "done":
+    if is_done(d):
         print("already done:", d)
         return True
     cmd = (f"python -m scaling.train --run {run} --features {' '.join(feature_dirs)} "
@@ -116,9 +149,15 @@ def stage(run, branch=None, trunk=None):
     elif MAX_STEPS:
         cmd += f" --max_steps {MAX_STEPS}"
     sh(cmd)
-    if status() != "done":
+    if not is_done(d):
         return False
     (d / "latest.pt").unlink()           # same content as the last snapshot, which keeps the optimizer too
+    if not branch:                       # the schedule not used: keep its start points as plain snapshots
+        for s in set(meta["runs"][run]["full_snapshot_steps"]) - start_points(run):
+            f = d / "snapshots" / f"step_{s:07d}.pt"
+            ck = torch.load(f, map_location="cpu", weights_only=False)
+            torch.save({k: v for k, v in ck.items() if k not in ("optimizer", "rng")}, f.with_suffix(".tmp"))
+            f.with_suffix(".tmp").replace(f)
     return True
 
 
