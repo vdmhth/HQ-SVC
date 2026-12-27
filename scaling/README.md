@@ -6,9 +6,9 @@ The model (`utils/models/models_v2_beta.HQ_SVC`) and the feature extractors
 (`utils/data_preprocessing.get_processed_file`) are the released HQ-SVC code, used
 unchanged. `git diff main -- utils/` is empty.
 
-## 66-singer study (branch `scaling-66`)
+## 66-singer study
 
-The sections below describe the 46-singer study (kept on `main`). This branch retrains on the
+The sections below describe the 46-singer study (its last commit is `d006cbd`). The code now retrains on the
 66-singer MultiSinger-EN (29,081 lead-vocal clips, 48 kHz mono). Model, extractors, sampler and
 batch are unchanged; what differs:
 

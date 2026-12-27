@@ -12,7 +12,7 @@
 #
 # | input | what for | needed |
 # |---|---|---|
-# | `00_assets` output (branch `scaling-66`) | code, pyworld wheel, encoders (`torch_hub/`) | yes |
+# | `00_assets` output (66-singer code) | code, pyworld wheel, encoders (`torch_hub/`) | yes |
 # | `01_splits66` output (`runs.json`) | runs, planned cooldown branches | yes |
 # | 05_eval_pairs output (`eval_pairs/`) | PopBuTFy pairs, references, banks | for PopBuTFy |
 # | `infer_pair_scale` (FreeSVC `inference_pack/`) | PopBuTFy `ref1` clips and cut sources | for PopBuTFy |
