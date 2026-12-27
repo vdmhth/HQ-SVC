@@ -1,41 +1,41 @@
 # %% [markdown]
 # # HQ-SVC scaling · 06 infer (offline, GPU)
 #
-# Converts every evaluation pair with every checkpoint (all exported + the release
-# checkpoint) and both reference modes (`ref20` main, `ref1` = the FreeSVC reference clip).
-# Noise is seeded per pair, so checkpoints differ only by their weights. See
-# `scaling/infer.py`. The session stops ~30 min before Kaggle's 12 h cap; to continue,
-# attach this notebook's previous output and set `RESUME_FROM`. To split the work over
-# accounts, give each copy its own `CKPTS`.
+# Converts every evaluation pair with the end of every cooldown branch found in the attached training
+# outputs, on both test sets in one session: NUS-48E (`ref20`), then PopBuTFy (`ref20` main, `ref1` =
+# the FreeSVC reference clip). Noise is seeded per pair, so checkpoints differ only by their weights.
+# See `scaling/infer.py`.
 #
-# NUS-48E: attach the 05_eval_pairs_nus output instead of 05_eval_pairs (`CORPUS = "auto"`
-# picks the set from the attached output; no FreeSVC pack, no PopBuTFy needed). NUS-48E has only
-# `ref20`. The 05 outputs of the 46-singer study are used as they are: they do not depend on the
-# training singers.
+# **In batches, on several accounts:** attach the `03_train` output of the runs that are ready; the
+# others are converted later or elsewhere the same way. `04_export` is not needed: this notebook
+# exports and checks the checkpoints itself (its output still works when attached instead of the
+# training outputs). Convert each run in ONE place: 07 stops when it finds two different conversions
+# of one pair. The release checkpoint is a batch of its own, done once: `CKPTS = "release"`, no
+# training output needed.
 #
-# Disk: /kaggle/working holds ~20 GB. Outputs are FLAC (same 16-bit samples as wav, about half
-# the size) and the session stops cleanly (state "full") at `MAX_GB`. Then save the version and
-# run again with its output attached and matched by `SKIP_FROM` (`RESUME_FROM` unset): what is
-# there is skipped, not copied. 07 takes all these outputs together.
+# **To continue** a session that stopped (12 h, or the ~20 GB of /kaggle/working at `MAX_GB`): save
+# the version, attach its output and run again. What is there is skipped, not copied. 07 takes all
+# the outputs together.
 #
-# **Inputs:** assets, the 04_export output (`index.json`), the 05_eval_pairs output, the
-# FreeSVC output holding `inference_pack/`, PopBuTFy (NUS-48E: assets, 04_export, 05_eval_pairs_nus).
-# **Output:** `/kaggle/working/infer/`: `wavs/<checkpoint>/<ref_mode>/<split>/*.wav`,
+# **Inputs:** `00_assets`; the `03_train` outputs; `05_eval_pairs` + the output holding
+# `inference_pack/` + PopBuTFy (PopBuTFy set); `05_eval_pairs_nus` (NUS-48E set). The 05 outputs of
+# the 46-singer study are used as they are: they do not depend on the training singers.
+#
+# **Output:** `/kaggle/working/<popbutfy|nus48e>/infer/`: `wavs/<checkpoint>/<ref_mode>/<split>/*.flac`,
 # `rows/<checkpoint>.jsonl`, `targets.npz`, `infer_meta.json`, `STATUS.json`.
 
 # %%
-CORPUS = "auto"               # auto (from the attached 05 output) | popbutfy | nus48e
-CKPTS = "all"                # all | exported (all but the release) | release | e.g. "N000_step0047506,N000_step0250000"
-REF_MODES = None             # None: "ref20,ref1" (popbutfy), "ref20" (nus48e); extra snapshots: "ref20"
-SPLITS = None                # None: "report,monitor" (popbutfy), "report" (nus48e); extra snapshots: "report"
-RESUME_FROM = None           # e.g. "/kaggle/input/**/hqsvc-infer/infer" (copied: only when it is small)
-SKIP_FROM = None             # e.g. "/kaggle/input/**/infer/infer_meta.json": every earlier output it matches
-FORMAT = "flac"              # flac | wav
-MAX_GB = 18.0                # stop before /kaggle/working/infer passes this size
-ZIP_FULL = False             # also zip the audio for download (doubles the output; it then fails to become a dataset)
-EXPORT = "/kaggle/input/**/index.json"                  # 04_export output
-EVALS = {"popbutfy": "/kaggle/input/**/eval_pairs/meta.json",          # 05_eval_pairs output
-         "nus48e": "/kaggle/input/**/eval_pairs_nus48e/meta.json"}        # 05_eval_pairs_nus output
+CKPTS = "trained"            # trained: every branch end attached | release: the authors' checkpoint, once | tags "N010-cd200000_step0250000,..."
+COOLDOWN = "200k+50k"        # the schedule 03_train ran (picked on HT1)
+CORPORA = "auto"             # auto: every set whose 05 output is attached | "popbutfy" | "nus48e" | "nus48e,popbutfy"
+REF_MODES = {"popbutfy": "ref20,ref1", "nus48e": "ref20"}
+SPLITS = {"popbutfy": "report,monitor", "nus48e": "report"}
+SKIP_FROM = "auto"           # auto: earlier outputs of this notebook, if attached | None
+FORMAT = "flac"              # flac | wav (same 16-bit samples, about twice the size)
+MAX_GB = 18.0                # both sets together
+EXPORT = "/kaggle/input/**/index.json"                  # 04_export output (optional)
+EVALS = {"nus48e": "/kaggle/input/**/eval_pairs_nus48e/meta.json",       # 05_eval_pairs_nus output
+         "popbutfy": "/kaggle/input/**/eval_pairs/meta.json"}            # 05_eval_pairs output
 PACK = "/kaggle/input/**/inference_pack/pairs.csv"
 PB = "/kaggle/input/**/popbutfy/data"
 
@@ -43,53 +43,104 @@ PB = "/kaggle/input/**/popbutfy/data"
 # <<nb_common>>
 
 # %%
+import torch
 from scaling.common import deadline_from_session
 DEADLINE = deadline_from_session(cap_h=12.0, safety_min=30.0)
-export = [Path(p).parent for p in glob.glob(EXPORT, recursive=True) if (Path(p).parent / "SHA256SUMS").exists()]
-assert len(export) == 1, f"expected one 04_export output, got {export}"
-sh(f"cd {export[0]} && sha256sum -c --quiet SHA256SUMS && echo checkpoints OK")
+assert torch.cuda.is_available(), "no GPU: turn the accelerator on"
+
+# ---- test sets (checked before the export, so that a missing input stops the session at once)
 found = {c: sorted(glob.glob(g, recursive=True)) for c, g in EVALS.items()}
-if CORPUS == "auto":
-    have = [c for c, v in found.items() if v]
-    assert len(have) == 1, f"attach one 05 output (05_eval_pairs or 05_eval_pairs_nus), or set CORPUS: {found}"
-    CORPUS = have[0]
-EVAL = EVALS[CORPUS]
-REF_MODES = REF_MODES or {"popbutfy": "ref20,ref1", "nus48e": "ref20"}[CORPUS]
-SPLITS = SPLITS or {"popbutfy": "report,monitor", "nus48e": "report"}[CORPUS]
-print(f"corpus {CORPUS} | ref modes {REF_MODES} | splits {SPLITS} | checkpoints {CKPTS}")
-assert CORPUS == "popbutfy" or REF_MODES == "ref20", "NUS-48E has only ref20"
-cmd = (f"python -m scaling.infer --eval_dir {find_one(EVAL).parent} --corpus {CORPUS} "
-       + (f"--pack {find_one(PACK).parent} --pb_root {find_one(PB)} " if CORPUS == "popbutfy" else "") +
-       f"--ckpt_dir {export[0]} --pretrain_dir {PRETRAIN} "
-       f"--ckpts {CKPTS} --ref_modes {REF_MODES} --splits {SPLITS} "
-       f"--out /kaggle/working/infer --deadline_unix {DEADLINE} --format {FORMAT} --max_gb {MAX_GB}")
-if SKIP_FROM:
-    skip = sorted({str(Path(q).parent) for q in glob.glob(SKIP_FROM, recursive=True)})
-    assert skip, f"SKIP_FROM matches nothing: {SKIP_FROM}"
-    print("skip_from:", *skip, sep="\n  ")
-    cmd += " --skip_from " + " ".join(skip)
-if RESUME_FROM:
-    cmd += f" --resume_from {find_one(RESUME_FROM)}"
-sh(cmd)
+corpora = [c for c in EVALS if found[c]] if CORPORA == "auto" else CORPORA.split(",")
+assert corpora, "attach a 05 output (05_eval_pairs and/or 05_eval_pairs_nus)"
+SETS = {}
+for c in corpora:
+    SETS[c] = f"--eval_dir {find_one(EVALS[c]).parent} --corpus {c} --ref_modes {REF_MODES[c]} --splits {SPLITS[c]}"
+    if c == "popbutfy":
+        SETS[c] += f" --pack {find_one(PACK).parent} --pb_root {find_one(PB)}"
+print("test sets:", ", ".join(corpora), "" if len(corpora) == 2 else f"  <- only this one ({EVALS})")
+
+# ---- checkpoints
+export = sorted({str(Path(p).parent) for p in glob.glob(EXPORT, recursive=True) if (Path(p).parent / "SHA256SUMS").exists()})
+trained = {}                                     # run -> {branch directory name: finished snapshot or None}
+for p in sorted(glob.glob("/kaggle/input/**/runs/*/run_info.json", recursive=True)
+                + glob.glob("/kaggle/input/**/runs/*/cooldown_*/run_info.json", recursive=True)):
+    info = json.loads(Path(p).read_text())
+    run = info["run"]
+    if "cooldowns" not in run:                   # HT1
+        print(f"[note] {p}: {run['name']} is not a scaling run, not converted here")
+        continue
+    assert info["splits_version"] == 2, f"{p}: a run of the 46-singer study, detach it"
+    ends = trained.setdefault(run["name"], {f"cooldown_{b['from_step']:07d}_{b['steps']}": None
+                                            for b in run["cooldowns"][COOLDOWN]})
+    if info.get("cooldown"):
+        d, cd = Path(p).parent, info["cooldown"]
+        assert d.name in ends, f"{d}: not a branch of schedule {COOLDOWN}"
+        snap = d / "snapshots" / f"step_{cd['from_step'] + cd['steps']:07d}.pt"
+        ends[d.name] = ends[d.name] or (snap if snap.exists() else None)
+
+ckpt_dir = None
+if CKPTS == "release":
+    print("the release checkpoint only")
+elif export:
+    assert len(export) == 1 and not trained, f"attach one 04_export output or the 03_train outputs, not both: {export}, {sorted(trained)}"
+    ckpt_dir = export[0]
+else:
+    assert trained, "no scaling run attached: attach 03_train outputs, or set CKPTS = 'release' for the authors' checkpoint"
+    for r, ends in trained.items():
+        for b, snap in ends.items():
+            print(f"  {r:<5} {b:<24} {'ready' if snap else 'NOT finished: left for a later batch'}")
+    ready = [f"{r}-cd{int(b.split('_')[1])}" for r, ends in trained.items() for b, snap in ends.items() if snap]
+    assert ready, "none of the attached runs has a finished cooldown branch"
+    ckpt_dir = "/tmp/export"
+    sh(f"python -m scaling.export_checkpoints --runs_root /kaggle/input --out {ckpt_dir} --steps ends "
+       f"--only {','.join(ready)} --splits_version 2 --assets_manifest {ASSETS}/manifest.json")
+if ckpt_dir:
+    sh(f"cd {ckpt_dir} && sha256sum -c --quiet SHA256SUMS && echo checkpoints OK")
 
 # %%
-sh("cat /kaggle/working/infer/STATUS.json && wc -l /kaggle/working/infer/rows/*.jsonl | tail -3 && "
-   "du -sh /kaggle/working/infer")
+# ---- earlier outputs of this notebook, per test set
+skip = {c: [] for c in corpora}
+for p in sorted(glob.glob("/kaggle/input/**/infer_meta.json", recursive=True)) if SKIP_FROM == "auto" else []:
+    m, d = json.loads(Path(p).read_text()), Path(p).parent
+    if m.get("corpus") in skip and "infer" in m and m.get("splits_version") in (None, 2) and (d / "rows").is_dir():
+        skip[m["corpus"]].append(str(d))         # not HT1's, not FreeSVC's, not the 46-singer study's
+print("earlier outputs:", skip)
+
+size = lambda d: sum(f.stat().st_size for f in Path(d).rglob("*") if f.is_file()) / 1e9 if Path(d).exists() else 0.0
+OUTS = {c: f"/kaggle/working/{c}/infer" for c in corpora}
+states = {}
+for c in corpora:
+    left = MAX_GB - sum(size(o) for k, o in OUTS.items() if k != c)
+    cmd = (f"python -m scaling.infer {SETS[c]} --pretrain_dir {PRETRAIN} "
+           f"--ckpts {'exported' if CKPTS == 'trained' else CKPTS} --out {OUTS[c]} "
+           f"--deadline_unix {DEADLINE} --format {FORMAT} --max_gb {left:.2f}")
+    if ckpt_dir:
+        cmd += f" --ckpt_dir {ckpt_dir}"
+    if skip[c]:
+        cmd += " --skip_from " + " ".join(skip[c])
+    print(f"\n===== {c} =====")
+    sh(cmd)
+    states[c] = json.loads(Path(OUTS[c], "STATUS.json").read_text())["state"]
+    if states[c] != "done":
+        break
 
 # %%
-# download links (interactive session). infer_meta.zip: rows, meta, timbre vectors, input map (small).
-# infer_full.zip (ZIP_FULL): everything incl. the audio, stored without compression (FLAC does not
-# shrink); made only when the copy still fits under Kaggle's ~20 GB of /kaggle/working.
+count = lambda d: {f.stem: sum(1 for _ in open(f)) for f in (Path(d) / "rows").glob("*.jsonl")}
+for c in corpora:
+    here, before = count(OUTS[c]), [count(d) for d in skip[c]]
+    print(f"\n{c}: {states.get(c, 'not started')}, {size(OUTS[c]):.2f} GB, files per checkpoint:")
+    for t in sorted(set(here).union(*before)):
+        n = sum(b.get(t, 0) for b in before)
+        print(f"    {t:<32} {here.get(t, 0):>4} here" + (f" + {n} in earlier outputs" if n else ""))
+if [states.get(c) for c in corpora] == ["done"] * len(corpora):
+    print("\nDONE: every checkpoint of this batch is converted on", " and ".join(corpora))
+else:
+    print("\nNOT FINISHED: save this version, attach its output to this notebook and run again")
+
+# %%
+# download link (interactive session): rows, meta, timbre vectors, input map (small, no audio)
 from IPython.display import FileLink, display
 os.chdir("/kaggle/working")
-sh("rm -f infer_meta.zip infer_full.zip")
-sh("zip -qr infer_meta.zip infer -x 'infer/wavs/*' 'infer/inputs/*' && ls -la infer_meta.zip")
-links = [FileLink("infer_meta.zip")]
-size = sum(f.stat().st_size for f in Path("infer").rglob("*") if f.is_file())
-if ZIP_FULL and 2 * size < 19.0e9:
-    sh("zip -0 -qr infer_full.zip infer && ls -la infer_full.zip")
-    links.append(FileLink("infer_full.zip"))
-elif ZIP_FULL:
-    print(f"infer is {size / 1e9:.1f} GB: no full zip (it would pass the 20 GB output limit); "
-          "download the output from the notebook's Output tab or attach it as a dataset")
-display(*links)
+sh(f"rm -f infer_meta.zip && zip -qr infer_meta.zip {' '.join(c for c in corpora if Path(c).exists())} "
+   "-x '*/infer/wavs/*' '*/infer/inputs/*' && ls -la infer_meta.zip")
+display(FileLink("infer_meta.zip"))

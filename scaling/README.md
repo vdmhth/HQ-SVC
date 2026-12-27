@@ -27,10 +27,12 @@ Clips with `eval_ok = 0` are never used as dev clips. Near-silent clips
 Order: `00_assets` (internet on), `01_splits66`, `02_preprocess` x 4, then
 
 1. `03_train` with `COOLDOWN = "200k+50k"`, the schedule `HT1` picked: trunk and cooldown branches of
-   three runs in one session (about 800k updates).
+   one run are 250k to 290k updates, 7 to 7.5 h at 10.5 it/s (HT1); list one or two runs per notebook.
 2. a session that stops before the end is continued with its output attached and `RESUME_FROM` set.
-3. `04_export` (branch ends), `06_infer` once per test set, `07_eval`. The `05` outputs of the
-   46-singer study are reused.
+3. `06_infer`, in batches: attach the `03_train` outputs of the runs that are ready (it exports the
+   branch ends itself, `04_export` is optional) and convert each run in one place only. The release
+   is a batch of its own, `CKPTS = "release"`, done once.
+4. `07_eval` with all the `06` outputs. The `05` outputs of the 46-singer study are reused.
 
 `HT1` itself is tested with `08_ht1_convert`, straight from the `03_train` output: every pair of the
 test set shared by the compared models, one reference clip per pair, for `HT1` and the release.
@@ -255,8 +257,9 @@ infer/inputs/, inputs.json      segments cut from the originals, pack clip -> in
 Outputs are FLAC (`--format`; the same 16-bit samples as a wav, about half the size; the
 first 22 checkpoints were converted to wav, which reads the same). `/kaggle/working` holds
 about 20 GB: at `MAX_GB` (18) the session stops cleanly with state `full`; save it and run
-again with that output attached and matched by `SKIP_FROM` (not `RESUME_FROM`, which copies):
-conversions already there are skipped and the timbre vectors are taken from it.
+again with that output attached (`SKIP_FROM = "auto"` finds it): conversions already there are
+skipped and the timbre vectors are taken from it. The notebook writes one folder per test set,
+`/kaggle/working/<popbutfy|nus48e>/infer/`.
 
 Metrics are computed later from these files; per-pair raw values are kept so that the
 PopBuTFy and NUS-48E sets can be merged without converting again.
@@ -268,8 +271,8 @@ files (165 Hz, exactly 6 + 6 required); the sung files are cut into 3-10 s segme
 silences (written to `eval_pairs_nus48e/nus_clips/`, referred to as `ev:...`); per singer,
 by a salted hash, 1 source song (11 segments), 2 bank songs (centroid, <= 20 clips) and 1
 reference song (`ref20`, then other non-bank, non-source segments); every ordered pair of
-singers with 3 source segments: 396 `report` pairs, `ref20` only. `06_infer` and `07_eval`
-with `CORPUS="nus48e"` (no pack, no PopBuTFy), on the first export and the release.
+singers with 3 source segments: 396 `report` pairs, `ref20` only. `06_infer` converts it in the same
+session as PopBuTFy when its `05` output is attached.
 
 ## Metrics (`07_eval`)
 

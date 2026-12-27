@@ -11,11 +11,14 @@
 # `COOLDOWN = None` trains the trunk only. A finished trunk that is attached is not trained again: the
 # branches read it in place.
 #
-# `RUN` may list several runs, trained one after the other (three runs with their branches are about
-# 800k updates, 10.5 h at 21 it/s). The `stages:` lines of the log say what this session will train.
-# A finished stage is skipped, so to continue a stopped session attach its output, set `RESUME_FROM`
-# and run again: every stage resumes bit-for-bit. The session stops itself ~30 min before Kaggle's
-# 12 h cap (latest.pt is also written every 30 min).
+# `RUN` may list several runs, trained one after the other. One run with its branches is 250k to 290k
+# updates, about 7 to 7.5 h at the 10.5 it/s that HT1 ran at, so two runs already take two sessions.
+# The `stages:` lines of the log say what this session will train. A finished stage is skipped, so to
+# continue a stopped session attach its output (the newest one only), set
+# `RESUME_FROM = "/kaggle/input/**/runs/{RUN}"` and run again: every stage resumes bit-for-bit, and
+# finished runs are carried into the new output. A run that has not started may be dropped from `RUN`
+# and trained in another notebook. The session stops itself ~30 min before Kaggle's 12 h cap
+# (latest.pt is also written every 30 min).
 
 # %%
 RUN = "N010,N075,N100"       # HT1 | HT1-ft | N000 N010 N025 N050 N075 N100 | F010 F025 F050 F075
