@@ -102,8 +102,12 @@ if ckpt_dir:
 skip = {c: [] for c in corpora}
 for p in sorted(glob.glob("/kaggle/input/**/infer_meta.json", recursive=True)) if SKIP_FROM == "auto" else []:
     m, d = json.loads(Path(p).read_text()), Path(p).parent
-    if m.get("corpus") in skip and "infer" in m and m.get("splits_version") in (None, 2) and (d / "rows").is_dir():
-        skip[m["corpus"]].append(str(d))         # not HT1's, not FreeSVC's, not the 46-singer study's
+    if m.get("corpus") not in skip or "infer" not in m or not (d / "rows").is_dir():
+        continue                                 # HT1's or FreeSVC's
+    if m.get("splits_version") != 2 and {f.stem for f in (d / "rows").glob("*.jsonl")} - {"release"}:
+        print(f"[note] {d}: an output of the 46-singer study, not used")
+        continue
+    skip[m["corpus"]].append(str(d))
 print("earlier outputs:", skip)
 
 size = lambda d: sum(f.stat().st_size for f in Path(d).rglob("*") if f.is_file()) / 1e9 if Path(d).exists() else 0.0
