@@ -292,7 +292,9 @@ transposed by the applied key.
   runs) and of hours (F runs + N100), F vs N at matched hours, seed pairs, final vs
   epoch-matched, each run vs the release; every comparison at both reading points. Two
   primary comparisons, fixed before any score, form their own Holm family: N100 - N010 and
-  the mean of F0xx - N0xx over the four matched-hours pairs. Column
+  the mean of F0xx - N0xx over the four matched-hours pairs. `last: 100 % vs 75 %`
+  (N100 - N075) is one more planned test, because the 46-singer study scored 75 % above 100 %;
+  read it next to the seed pair N100-s2 - N100. Column
   `stratum`: `balanced` (the main reading: mean per target, then per target gender, then of
   the two genders; 22 of the 32 targets are female), `all` (pooled over pairs), target gender
   (`tgt_F`, `tgt_M`) and, when several corpora are read, each corpus, its balanced mean and

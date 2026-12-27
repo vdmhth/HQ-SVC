@@ -41,7 +41,10 @@ families above do not change):
 
   primary   the two comparisons fixed before any score (own Holm family of two): N100 - N010 (more
             data) and the mean of F0xx - N0xx over 10, 25, 50, 75 % (more singers at the same
-            hours); all their runs must be present
+            hours). The first is given as soon as N010 and N100 are present, its p-value corrected
+            for two comparisons from the start; the second needs all eight runs
+  last      N100 - N075, the last quarter of the data (one test, no correction): in the 46-singer
+            study 75 % scored above 100 %. Read it next to the seed difference N100-s2 - N100
 
 Strata (column ``stratum``): ``balanced`` (the main reading: the mean over each target's pairs,
 then over the targets of a gender, then of the two genders, so that the 22 female and 10 male
@@ -171,17 +174,25 @@ def analyse(d, k, reads, present, runs, tagd, points, slopes, tests):
         if len(fr) >= 3:
             sl = slope(d, k, [ck[r] for r in fr], [runs[r]["hours"] for r in fr])
             slopes.append(dict(tagd, reading=reading, family="fraction", x="training hours", runs=" ".join(fr), **sl))
-        block = [dict(test="vs N000", a=fam[0], b=r, **paired(d, k, ck[fam[0]], ck[r])) for r in fam[1:]]
+        block = [dict(test=f"vs {fam[0]}", a=fam[0], b=r, **paired(d, k, ck[fam[0]], ck[r])) for r in fam[1:]]
         block += [dict(test="singers (same hours)", a=a, b=b, **paired(d, k, ck[a], ck[b]))
                   for a, b in SAME_HOURS if ck.get(a) in present and ck.get(b) in present]
         block += [dict(test=seed_test(runs, a, b), a=a, b=b, **paired(d, k, ck[a], ck[b]))
                   for a, b in SEEDS if ck.get(a) in present and ck.get(b) in present]
         add_holm(block, tests, dict(tagd, reading=reading))
-        if all(ck.get(r) in present for ab in [*SAME_HOURS, ("N010", "N100")] for r in ab):
-            add_holm([dict(test="primary: more data", a="N010", b="N100", **paired(d, k, ck["N010"], ck["N100"])),
-                      dict(test="primary: more singers (same hours)", a=" ".join(n for n, _ in SAME_HOURS),
-                           b=" ".join(f for _, f in SAME_HOURS),
-                           **contrast(d, k, {ck[r]: w / len(SAME_HOURS) for n, f in SAME_HOURS for r, w in ((f, 1), (n, -1))}))],
+        has = lambda *names: all(ck.get(r) in present for r in names)
+        if has("N010", "N100"):
+            block = [dict(test="primary: more data", a="N010", b="N100", **paired(d, k, ck["N010"], ck["N100"]))]
+            if has(*(r for ab in SAME_HOURS for r in ab)):
+                block.append(dict(test="primary: more singers (same hours)", a=" ".join(n for n, _ in SAME_HOURS),
+                                  b=" ".join(f for _, f in SAME_HOURS),
+                                  **contrast(d, k, {ck[r]: w / len(SAME_HOURS) for n, f in SAME_HOURS
+                                                    for r, w in ((f, 1), (n, -1))})))
+                add_holm(block, tests, dict(tagd, reading=reading))
+            else:                                # the second one is still to come: correct for both already
+                tests.append(dict(tagd, reading=reading, **block[0], p_holm=min(1.0, 2 * block[0]["p"])))
+        if has("N075", "N100"):
+            add_holm([dict(test="last: 100 % vs 75 %", a="N075", b="N100", **paired(d, k, ck["N075"], ck["N100"]))],
                      tests, dict(tagd, reading=reading))
         if "release" in present:                 # each run against the released checkpoint (own Holm family)
             add_holm([dict(test="vs release", a="release", b=r, **paired(d, k, "release", ck[r]))
@@ -338,8 +349,8 @@ def console_strata(points, encoder, names):
 
 
 def console_primary(tests, encoder):
-    """The two primary comparisons on SECS, balanced over target genders (pooled with --strata all)."""
-    P = [t for t in tests if t["test"].startswith("primary") and t["encoder"] == encoder and t["metric"] == "secs"]
+    """The primary comparisons and the last quarter of the data on SECS, balanced over target genders (pooled with --strata all)."""
+    P = [t for t in tests if t["test"].startswith(("primary", "last")) and t["encoder"] == encoder and t["metric"] == "secs"]
     main = [t for t in P if t["stratum"] == "balanced"] or [t for t in P if t["stratum"] == "all"]
     if main:
         print(f"\nprimary comparisons, {ec.ENC_NAME.get(encoder, encoder)} SECS (%), stratum {main[0]['stratum']}:")
