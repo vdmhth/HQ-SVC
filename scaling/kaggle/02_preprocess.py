@@ -49,19 +49,19 @@ if group == "ms":            # one folder of links over every attached lead_part
     print("audio:", *parts, "->", sum(1 for _ in root.glob("*/*.wav")), "wavs")
 else:
     root = find_one(ROOTS[group])
-    names = root.parent / "rename_map.csv"
-    if names.exists():       # uploaded with other file names (Kaggle refuses some characters): links with the names of clips.tsv
-        import csv
-        from scaling.common import read_tsv
-        new = {r["old"]: r["new"] for r in csv.DictReader(names.open(encoding="utf-8", newline=""))}
+    import re
+    from scaling.common import read_tsv
+    want = [r["relpath"] for r in read_tsv("scaling/splits/clips.tsv") if r["shard"] == SHARD]
+    have = {p.relative_to(root).as_posix() for p in root.rglob("*.[wm][ap][v3]")}
+    if not set(want) <= have:        # Kaggle refuses some characters, so the uploaded copy has _ instead: link the old names
+        kaggle_name = lambda p: p if p in have else re.sub("['\"*:<>?|\uff1f]", "_", p)
         links = Path("/tmp/named")
         shutil.rmtree(links, ignore_errors=True)
-        for r in read_tsv("scaling/splits/clips.tsv"):
-            if r["shard"] == SHARD:
-                old = f"{root.name}/{r['relpath']}"
-                (links / r["relpath"]).parent.mkdir(parents=True, exist_ok=True)
-                (links / r["relpath"]).symlink_to(root.parent / new.get(old, old))
-        print(f"{names}: {len(new)} renamed files")
+        for p in want:
+            (links / p).parent.mkdir(parents=True, exist_ok=True)
+            (links / p).symlink_to(root / kaggle_name(p))
+        print(f"{len(set(want) - have)} files have another name in {root}, "
+              f"{sum(kaggle_name(p) not in have for p in want)} of them not found")
         root = links
 roots = f"--root {group}={root}"
 sh(f"python -m scaling.preprocess --shard {SHARD} --out {OUT} --pretrain_dir {PRETRAIN} {roots} "
