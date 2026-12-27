@@ -33,6 +33,9 @@ Order: `00_assets` (internet on), `01_splits66`, `02_preprocess` x 4, then
 3. `04_export` (branch ends), `06_infer` once per test set, `07_eval`. The `05` outputs of the
    46-singer study are reused.
 
+`HT1` itself is tested with `08_ht1_convert`, straight from the `03_train` output: every pair of the
+test set shared by the compared models, one reference clip per pair, for `HT1` and the release.
+
 Run names are
 shared with the earlier study, so never attach the outputs of both to one notebook.
 `preprocess` stops when audio files are missing and lists clips whose length differs from
