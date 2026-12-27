@@ -45,8 +45,8 @@
 # `/kaggle/working/eval/` (PopBuTFy) and `/kaggle/working/eval_nus48e/`: `per_pair.tsv`,
 # `calibration.json`, `meta.json`, caches. `/kaggle/working/stats/`: `points.csv`, `slopes.csv`,
 # `paired.csv`, `trajectory.csv`, `readings.json` and `figures/` (PNG + PDF). `eval_results.zip`:
-# all of it without the caches. With all 12 runs: 23 checkpoints, 17,480 PopBuTFy rows (380 pairs x
-# 2 reference modes) and 9,108 NUS-48E rows (396 pairs).
+# all of it without the caches. With all 10 runs: 20 checkpoints, 15,200 PopBuTFy rows (380 pairs x
+# 2 reference modes) and 7,920 NUS-48E rows (396 pairs).
 
 # %%
 CHECK_ONLY = False           # True: print the input check (setup cell) and stop before scoring

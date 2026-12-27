@@ -18,7 +18,7 @@
 # 12 h cap (latest.pt is also written every 30 min).
 
 # %%
-RUN = "N010,N075,N100"       # HT1 | HT1-ft | N000 N010 N025 N050 N075 N100 | N010-s2 N100-s2 | F010 F025 F050 F075
+RUN = "N010,N075,N100"       # HT1 | HT1-ft | N000 N010 N025 N050 N075 N100 | F010 F025 F050 F075
 COOLDOWN = "200k+50k"        # scaling runs: trunk + the branches of this schedule | None = trunk only
                              # HT1, HT1-ft: None (HT1 always runs its trunk and both schedules)
 RESUME_FROM = None           # e.g. "/kaggle/input/**/runs/HT1"; several runs: "/kaggle/input/**/runs/{RUN}"

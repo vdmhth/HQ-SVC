@@ -12,8 +12,8 @@
 # **Output** `/kaggle/working/<RUN>-cd<S>/` (branch that started at step S), the directory's own
 # layout: `run_info.json`, `STATUS.json`, `logs/...` and the inference checkpoints
 # `<RUN>-cd<S>_stepXXXXXXX.pth` (bare state_dict, loaded back with `load_hq_svc` and compared tensor
-# by tensor) + `.json`. `index.json` and `SHA256SUMS` at the top. All 12 scaling runs give 22
-# checkpoints, about 5.3 GB (N100 and N100-s2 have one branch, the others two).
+# by tensor) + `.json`. `index.json` and `SHA256SUMS` at the top. The 10 scaling runs give 19
+# checkpoints, about 4.6 GB (N100 has one branch, the others two).
 
 # %%
 STEPS = "ends"               # ends (cooldown ends: the main result) | paper (+ trunk at em and 200k) | all | rest | "25000,50000"

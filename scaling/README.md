@@ -15,7 +15,7 @@ batch are unchanged; what differs:
 | | |
 |---|---|
 | Lists | `01_splits66` / `scaling.build_splits66`: reads `splits_v1` and, from the old splits, only the GTSinger-EN and PopBuTFy rows |
-| Runs | `HT1` (50 training singers, no GTSinger-EN), `HT1-ft` (same clips from the release), and the scaling runs `N*` / `F*` with new lists |
+| Runs | `HT1` (50 training singers, no GTSinger-EN), `HT1-ft` (same clips from the release), and 10 scaling runs `N000`..`N100`, `F010`..`F075` with new lists (`runs.json` also lists `N010-s2` and `N100-s2`, which are not trained) |
 | Features | `ms1`..`ms4` must be extracted again (about 9.5 GB each); the old `gt` and `pb` shards are reused |
 | LR | constant 1.5e-4, then linear to 0; 250k updates in total, either 200k + 50k or 150k + 100k. `HT1` trains both from one trunk and its valid singers pick the schedule; the scaling runs use the same one |
 | Readings | each scaling run is read at the end of its cooldown branches: `final` (250k updates) and `epoch_matched` (as many epochs as `N100`). `cooldowns` in `runs.json` lists the branches of both schedules |
