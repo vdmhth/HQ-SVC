@@ -4,7 +4,8 @@
         [--encoder redimnet] [--ref_mode ref20] [--reading epoch_matched]
 
 Writes PNG (200 dpi) and PDF; ``scaling`` and ``trajectory`` for the pooled stratum and again
-per set (``scaling_popbutfy``, ...) when several sets were read together:
+for the gender-balanced mean (``scaling_balanced``: the main figure) and per set
+(``scaling_popbutfy``, ...) when several sets were read together:
 
   scaling      metric against training singers (nested runs) and hours (F runs + N100), at the
                epoch-matched and final checkpoints, 95 % CI; seeds as open markers; the
@@ -178,7 +179,8 @@ def fig_scaling(plt, P, runs, ck, main_reading, out, encoder, mode, name="scalin
         h.append(Line2D([], [], marker="D", color=TEXT2, ls="none", ms=5))
         l.append("after LR cooldown")
     fig.legend(h, l, loc="upper center", ncol=len(l), bbox_to_anchor=(0.5, 1.03))
-    fig.suptitle(f"{mode}, {encoder} - mean over pairs, 95% CI over target singers", x=0.01, ha="left",
+    avg = "gender-balanced mean" if "balanced" in mode else "mean over pairs"
+    fig.suptitle(f"{mode}, {encoder} - {avg}, 95% CI over target singers", x=0.01, ha="left",
                  y=1.07, fontsize=8, color=TEXT2)
     fig.tight_layout()
     save(fig, out, name)
@@ -349,7 +351,8 @@ def fig_finetune(plt, T, P, runs, out, encoder, mode, reading, name="finetune"):
                 Line2D([], [], color=TEXT2, marker="o", mfc="white", mew=1.3, ls="none")],
                ["epoch-matched snapshot", "release", "second seed"], loc="upper right", ncol=3,
                bbox_to_anchor=(1.0, 1.03))
-    fig.suptitle(f"{mode}, {encoder} - mean over pairs, 95% CI over target singers (right)", x=0.01, ha="left",
+    avg = "gender-balanced mean" if "balanced" in mode else "mean over pairs"
+    fig.suptitle(f"{mode}, {encoder} - {avg}, 95% CI over target singers (right)", x=0.01, ha="left",
                  y=1.03, fontsize=8, color=TEXT2)
     fig.tight_layout()
     save(fig, out, name)
@@ -424,7 +427,7 @@ def main():
     P = P[P.ref_mode == args.ref_mode]
     T = T[T.ref_mode == args.ref_mode] if len(T) else T
     # pooled ("all") and, with several sets, each set ("popbutfy", "nus48e"); not the gender strata
-    strata = ["all"] + sorted(s for s in P.stratum.unique() if s != "all" and "tgt_" not in s)
+    strata = ["all"] + sorted(s for s in P.stratum.unique() if s != "all" and "tgt_" not in s and ":" not in s)
     plt = style()
     for st_ in strata:
         sfx, lab = ("", args.ref_mode) if st_ == "all" else (f"_{st_}", f"{args.ref_mode}, {st_}")

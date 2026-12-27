@@ -39,12 +39,19 @@ families above do not change):
             gap before and after the cooldown (slope per doubling over the two runs, and the
             change of the gap), the seed difference after the cooldown
 
-Strata (column ``stratum``): ``all``, the target singer's gender (``tgt_F``, ``tgt_M``: the
-training data are mostly male, the PopBuTFy targets mostly female) and, when several corpora
-are read together (PopBuTFy + NUS-48E), each corpus and corpus x target gender. The extra
+  primary   the two comparisons fixed before any score (own Holm family of two): N100 - N010 (more
+            data) and the mean of F0xx - N0xx over 10, 25, 50, 75 % (more singers at the same
+            hours); all their runs must be present
+
+Strata (column ``stratum``): ``balanced`` (the main reading: the mean over each target's pairs,
+then over the targets of a gender, then of the two genders, so that the 22 female and 10 male
+targets weigh the same; bootstrap within gender), ``all`` (pooled over pairs), the target singer's
+gender (``tgt_F``, ``tgt_M``: the training data are mostly male, the PopBuTFy targets mostly
+female) and, when several corpora
+are read together (PopBuTFy + NUS-48E), each corpus, its balanced mean and corpus x target gender. The extra
 readings (``step...``, ``em_x...``) and the trajectory are computed only within one corpus
 (the snapshots were converted for PopBuTFy only): ``all``, ``tgt_F``, ``tgt_M`` when one
-corpus is read, else ``<corpus>`` and ``<corpus>:tgt_F|M``; every stratum is read at
+corpus is read, else ``<corpus>``, ``<corpus>:balanced`` and ``<corpus>:tgt_F|M``; every stratum is read at
 ``epoch_matched`` and ``final``.
 
     python -m scaling.eval_stats --per_pair .../eval/per_pair.tsv [more.tsv ...] --out .../eval/stats \
@@ -73,7 +80,28 @@ FT_SEEDS = [("R000", "R000-s2"), ("R100", "R100-s2")]
 FT_PAIRS = [("R000", "R100"), ("R000-s2", "R100-s2")]          # few -> many singers, pretrained start
 CD_PAIRS = [("N010", "N100"), ("N010-s2", "N100-s2")]          # the two ends of the nested curve
 CD_RE = re.compile(r"^(?P<base>.+)-cd(?P<S>\d+)_step(?P<step>\d+)$")
+BALANCED = "balanced|"             # group = BALANCED + gender + "|" + corpus:singer in the balanced strata
 tag = lambda r, s: f"{r}_step{s:07d}"
+
+
+def summary(cl, pooled):
+    """Mean, 95 % CI and sign-flip p of {target: values}: pooled over pairs, or balanced over target genders."""
+    if not (cl and all(g.startswith(BALANCED) for g in cl)):
+        lo, hi = ec.boot_ci(cl)
+        return pooled, lo, hi, ec.signflip_p(cl)
+    by = {}
+    for g, v in cl.items():
+        by.setdefault(g.split("|")[1], []).append(float(np.mean(v)))
+    if len(by) < 2:                                # only one gender scored: there is no balanced mean
+        return (float("nan"),) * 4
+    by = [np.array(by[g]) for g in sorted(by)]
+    rng = np.random.default_rng(ec.SEED)
+    bs = np.mean([v[rng.integers(len(v), size=(ec.N_BOOT, len(v)))].mean(1) for v in by], axis=0)
+    obs = float(np.mean([v.mean() for v in by]))
+    fl = np.mean([(rng.choice([-1, 1], size=(10000, len(v))) * v).mean(1) for v in by], axis=0)
+    p = float((np.sum(np.abs(fl) >= abs(obs) - 1e-12) + 1) / (len(fl) + 1))
+    lo, hi = np.percentile(bs, [2.5, 97.5]) if min(map(len, by)) > 1 else (np.nan, np.nan)
+    return obs, float(lo), float(hi), p
 
 
 def seed_test(runs, a, b):
@@ -92,8 +120,8 @@ def per_point(d, metric, pts):
     out = []
     for pt in pts:
         cl = ec.clusters(w[pt].to_numpy(), g)
-        lo, hi = ec.boot_ci(cl)
-        out.append(dict(checkpoint=pt, mean=float(np.nanmean(w[pt])), lo=lo, hi=hi,
+        mean, lo, hi, _ = summary(cl, float(np.nanmean(w[pt])))
+        out.append(dict(checkpoint=pt, mean=mean, lo=lo, hi=hi,
                         n_pairs=int(w[pt].notna().sum()), n_targets=len(cl)))
     return out
 
@@ -102,8 +130,8 @@ def paired(d, metric, a, b):
     w = wide(d, metric, [a, b]).dropna()
     g = w.index.get_level_values("group")
     cl = ec.clusters((w[b] - w[a]).to_numpy(), g)
-    lo, hi = ec.boot_ci(cl)
-    return dict(delta=float((w[b] - w[a]).mean()), lo=lo, hi=hi, p=ec.signflip_p(cl), n=len(w), n_targets=len(cl))
+    delta, lo, hi, p = summary(cl, float((w[b] - w[a]).mean()))
+    return dict(delta=delta, lo=lo, hi=hi, p=p, n=len(w), n_targets=len(cl))
 
 
 def contrast(d, metric, weights):
@@ -113,9 +141,8 @@ def contrast(d, metric, weights):
     g = w.index.get_level_values("group")
     v = w.to_numpy() @ np.array([weights[c] for c in cols], dtype=float)
     cl = ec.clusters(v, g)
-    lo, hi = ec.boot_ci(cl)
-    return dict(delta=float(v.mean()) if len(v) else float("nan"), lo=lo, hi=hi, p=ec.signflip_p(cl),
-                n=len(w), n_targets=len(cl))
+    delta, lo, hi, p = summary(cl, float(v.mean()) if len(v) else float("nan"))
+    return dict(delta=delta, lo=lo, hi=hi, p=p, n=len(w), n_targets=len(cl))
 
 
 def slope(d, metric, pts, x):
@@ -125,9 +152,8 @@ def slope(d, metric, pts, x):
     lx = np.log2(np.asarray(x, dtype=float))
     xc = lx - lx.mean()
     cl = ec.clusters(w.to_numpy() @ xc / (xc @ xc), g)
-    lo, hi = ec.boot_ci(cl)
-    return dict(slope=float(np.mean([v for vs in cl.values() for v in vs])) if cl else float("nan"),
-                lo=lo, hi=hi, p=ec.signflip_p(cl), n=len(w), n_targets=len(cl))
+    b, lo, hi, p = summary(cl, float(np.mean([v for vs in cl.values() for v in vs])) if cl else float("nan"))
+    return dict(slope=b, lo=lo, hi=hi, p=p, n=len(w), n_targets=len(cl))
 
 
 def analyse(d, k, reads, present, runs, tagd, points, slopes, tests):
@@ -151,6 +177,12 @@ def analyse(d, k, reads, present, runs, tagd, points, slopes, tests):
         block += [dict(test=seed_test(runs, a, b), a=a, b=b, **paired(d, k, ck[a], ck[b]))
                   for a, b in SEEDS if ck.get(a) in present and ck.get(b) in present]
         add_holm(block, tests, dict(tagd, reading=reading))
+        if all(ck.get(r) in present for ab in [*SAME_HOURS, ("N010", "N100")] for r in ab):
+            add_holm([dict(test="primary: more data", a="N010", b="N100", **paired(d, k, ck["N010"], ck["N100"])),
+                      dict(test="primary: more singers (same hours)", a=" ".join(n for n, _ in SAME_HOURS),
+                           b=" ".join(f for _, f in SAME_HOURS),
+                           **contrast(d, k, {ck[r]: w / len(SAME_HOURS) for n, f in SAME_HOURS for r, w in ((f, 1), (n, -1))}))],
+                     tests, dict(tagd, reading=reading))
         if "release" in present:                 # each run against the released checkpoint (own Holm family)
             add_holm([dict(test="vs release", a="release", b=r, **paired(d, k, "release", ck[r]))
                       for r in runs if not runs[r].get("init") and ck.get(r) in present], tests,
@@ -278,7 +310,7 @@ def console_curve(points, slopes, tagd, reads, present, lab, f):
               and all(p_[x] == tagd[x] for x in tagd)}
         sl = next((s for s in slopes if s["reading"] == reading and s["family"] == "nested"
                    and all(s[x] == tagd[x] for x in tagd)), None)
-        print(f"{tagd['ref_mode']:<6}{reading:<14}{ec.ENC_NAME.get(tagd['encoder'], tagd['encoder']):<13}{lab:<32}"
+        print(f"{tagd['stratum']:<9}{tagd['ref_mode']:<6}{reading:<14}{ec.ENC_NAME.get(tagd['encoder'], tagd['encoder']):<13}{lab:<32}"
               + "".join(f"{f(pp[ck[r]]['mean']):>8}" for r in fam)
               + (f"   slope {f(sl['slope'])} [{f(sl['lo'])}, {f(sl['hi'])}]" if sl else ""))
 
@@ -303,6 +335,17 @@ def console_strata(points, encoder, names):
             m = {run_of(c): v for c, v in zip(g.checkpoint, g["mean"])}
             print(f"  {'':<8}{st:<20}{int(g.n_targets.max()):>8}"
                   + "".join(f"{100 * m[r]:>9.1f}" if r in m else f"{'':>9}" for r in order))
+
+
+def console_primary(tests, encoder):
+    """The two primary comparisons on SECS, balanced over target genders (pooled with --strata all)."""
+    P = [t for t in tests if t["test"].startswith("primary") and t["encoder"] == encoder and t["metric"] == "secs"]
+    main = [t for t in P if t["stratum"] == "balanced"] or [t for t in P if t["stratum"] == "all"]
+    if main:
+        print(f"\nprimary comparisons, {ec.ENC_NAME.get(encoder, encoder)} SECS (%), stratum {main[0]['stratum']}:")
+    for t in main:
+        print(f"  {t['ref_mode']:<6}{t['reading']:<15}{t['test']:<38}{100 * t['delta']:+6.1f} "
+              f"[{100 * t['lo']:+.1f}, {100 * t['hi']:+.1f}]  p_holm {t['p_holm']:.3f}")
 
 
 def console_branches(tests, slopes, encoder):
@@ -356,10 +399,12 @@ def main():
     df["tgt_gender"] = df["condition"].str.split("->").str[1]
     strata = [("all", None)]
     if args.strata != "all":
+        strata += [("balanced", None)]
         strata += [(f"tgt_{g}", df.tgt_gender == g) for g in ("F", "M") if (df.tgt_gender == g).any()]
     corpora = sorted(df.corpus.unique())
     if args.strata == "full" and len(corpora) > 1:
         strata += [(c, df.corpus == c) for c in corpora]
+        strata += [(f"{c}:balanced", df.corpus == c) for c in corpora]
         strata += [(f"{c}:tgt_{g}", (df.corpus == c) & (df.tgt_gender == g)) for c in corpora for g in ("F", "M")
                    if ((df.corpus == c) & (df.tgt_gender == g)).any()]
     print("strata:", ", ".join(f"{n} ({(df if m is None else df[m]).group.nunique()} targets)" for n, m in strata))
@@ -406,6 +451,8 @@ def main():
         run_of.update({tag(n, st): (n, st) for st in b["steps"]})
     for stratum, mask in strata:
         ds = df if mask is None else df[mask]
+        if stratum.endswith("balanced"):
+            ds = ds.assign(group=BALANCED + ds.tgt_gender + "|" + ds.group)
         one_corpus = ds.corpus.nunique() == 1           # steps / trajectory only within one corpus
         reads = READ if one_corpus else {k: v for k, v in READ.items()
                                           if k in ("epoch_matched", "final") or k.startswith("trunk@")}
@@ -430,7 +477,7 @@ def main():
                             trajectory.append(dict(tagd, run=rn, step=st,
                                                    x_epoch_matched=round(st / info[rn]["epoch_matched_step"], 4),
                                                    n_singers=info[rn]["n_singers"], hours=info[rn]["hours"], **r_))
-                    if stratum == "all":
+                    if stratum in ("all", "balanced"):
                         console_curve(points, slopes, tagd, reads, present, lab, FMT[kind])
     pd.DataFrame(points).to_csv(out / "points.csv", index=False)
     pd.DataFrame(slopes).to_csv(out / "slopes.csv", index=False)
@@ -438,6 +485,7 @@ def main():
     tr = pd.DataFrame(trajectory)
     tr.to_csv(out / "trajectory.csv", index=False)
     console_strata(points, encoders[0] if encoders else "F0", list(runs) + list(branches))
+    console_primary(tests, encoders[0] if encoders else "F0")
     tr = tr[tr.stratum == tr.stratum.iloc[0]] if len(tr) else tr     # all, or the first corpus
     kinds = [("from scratch", lambda r: r in scratch), ("fine-tuned from the release", lambda r: r in runs and r not in scratch),
              ("cooldown branches", lambda r: r in branches)]

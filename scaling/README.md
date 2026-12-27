@@ -290,9 +290,13 @@ transposed by the applied key.
   `points.csv`, `slopes.csv`, `paired.csv`: 95 % cluster-bootstrap CIs over target singers,
   sign-flip tests with Holm per metric, slopes per doubling of training singers (nested
   runs) and of hours (F runs + N100), F vs N at matched hours, seed pairs, final vs
-  epoch-matched, each run vs the release; every comparison at both reading points. Column
-  `stratum`: `all`, target gender (`tgt_F`, `tgt_M`) and, when several corpora are read,
-  each corpus and corpus x target gender (step readings and trajectory within one corpus).
+  epoch-matched, each run vs the release; every comparison at both reading points. Two
+  primary comparisons, fixed before any score, form their own Holm family: N100 - N010 and
+  the mean of F0xx - N0xx over the four matched-hours pairs. Column
+  `stratum`: `balanced` (the main reading: mean per target, then per target gender, then of
+  the two genders; 22 of the 32 targets are female), `all` (pooled over pairs), target gender
+  (`tgt_F`, `tgt_M`) and, when several corpora are read, each corpus, its balanced mean and
+  corpus x target gender (step readings and trajectory within one corpus).
   Rows found in several `per_pair.tsv` are kept once (the first file wins).
   Fine-tuned runs (R000, R100, + `-s2`) and cooldown branches (`<RUN>-cd<S>`) are read in
   their own Holm families (reading `finetune@...`, `cooldown`, `cooldown@...`), so the
