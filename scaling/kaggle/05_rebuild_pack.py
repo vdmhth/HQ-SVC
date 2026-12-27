@@ -123,7 +123,7 @@ for j, r in enumerate(sorted(clips, key=lambda r: r["path"])):
         assert known[r["path"]][0] == r["pb_relpath"], r["path"]
         start, how = int(round(known[r["path"]][1] * SR_PACK)), "earlier 06 output"
         d = distance(write_cut(dst, y, start, n), r)
-        ok = CLOSE(d)
+        ok = d[0] <= 0.01 and d[1] <= 40         # 06 already checked this position against the original pack
     else:
         hit = find_cut(dst, y, n, r)
         start, how, d = hit or (-1, "NOT FOUND", (float("nan"), -1))
