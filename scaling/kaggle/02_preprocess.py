@@ -49,6 +49,20 @@ if group == "ms":            # one folder of links over every attached lead_part
     print("audio:", *parts, "->", sum(1 for _ in root.glob("*/*.wav")), "wavs")
 else:
     root = find_one(ROOTS[group])
+    names = root.parent / "rename_map.csv"
+    if names.exists():       # uploaded with other file names (Kaggle refuses some characters): links with the names of clips.tsv
+        import csv
+        from scaling.common import read_tsv
+        new = {r["old"]: r["new"] for r in csv.DictReader(names.open(encoding="utf-8", newline=""))}
+        links = Path("/tmp/named")
+        shutil.rmtree(links, ignore_errors=True)
+        for r in read_tsv("scaling/splits/clips.tsv"):
+            if r["shard"] == SHARD:
+                old = f"{root.name}/{r['relpath']}"
+                (links / r["relpath"]).parent.mkdir(parents=True, exist_ok=True)
+                (links / r["relpath"]).symlink_to(root.parent / new.get(old, old))
+        print(f"{names}: {len(new)} renamed files")
+        root = links
 roots = f"--root {group}={root}"
 sh(f"python -m scaling.preprocess --shard {SHARD} --out {OUT} --pretrain_dir {PRETRAIN} {roots} "
    f"--deadline_unix {DEADLINE}" + (f" --limit {LIMIT}" if LIMIT else "") + (f" --procs {PROCS}" if PROCS else ""))
