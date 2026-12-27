@@ -57,7 +57,7 @@ except subprocess.CalledProcessError as e:
     sh(f"pip wheel --no-deps -w {OUT}/wheels {PYWORLD}")
 assert list((OUT / "wheels").glob("pyworld-*.whl")), "no pyworld wheel"
 sh(f"pip install --no-index --no-deps --find-links {OUT}/wheels pyworld -q")
-print("pyworld", sh("python -c 'import pyworld; print(pyworld.__version__)'"))
+print("pyworld", sh("python -c 'import importlib.metadata as m; print(m.version(\"pyworld\"))'"))
 
 # speaker encoders of 07_eval: torch.hub cache (repo code + weights), loaded offline with
 # --torch_hub (scaling.eval_common.use_local_hub)

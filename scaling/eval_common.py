@@ -22,6 +22,15 @@ from pathlib import Path
 
 import numpy as np
 
+try:                                    # pyworld 0.3.5 reads its version through pkg_resources, which new setuptools dropped
+    import pkg_resources  # noqa: F401
+except ImportError:
+    import importlib.metadata
+    import sys
+    import types
+    sys.modules["pkg_resources"] = types.SimpleNamespace(
+        get_distribution=lambda name: types.SimpleNamespace(version=importlib.metadata.version(name)))
+
 SR, HOP_MS = 16000, 10.0
 SPK_ENCODERS = ["redimnet", "redimnet2"]          # WavLM-SV was not admitted (paper Table 4)
 ENC_NAME = {"redimnet": "ReDimNet-b6", "redimnet2": "ReDimNet2-b6", "wavlm": "WavLM-SV"}

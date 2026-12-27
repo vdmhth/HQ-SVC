@@ -78,7 +78,7 @@ if HUB.exists():
     print("speaker encoders from", HUB, json.loads((ASSETS / "manifest.json").read_text()).get("torch_hub"))
 else:
     print("no torch_hub in the assets: encoders downloaded by torch.hub (needs Internet ON; rerun 00_assets)")
-import importlib; importlib.import_module("pyworld")
+import scaling.eval_common, pyworld        # eval_common first: it stands in for pkg_resources where setuptools lacks it
 assert Path("scaling/plot_stats.py").exists(), "assets made before plot_stats.py: rerun 00_assets"
 assert Path("scaling/splits/runs.json").exists(), "attach the splits dataset (runs.json)"
 
